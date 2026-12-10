@@ -52,6 +52,8 @@ A hardware test reversed the GPU roles. Each device matched the CPU reference in
 
 In the preview, the A380 matched the CPU output in 48 additional packed-texture cases. On the test system's PCIe Gen3 ×1 host link, a 4 MiB packed texture took about 14 ms through the A380 and 0.25–0.31 ms on the CPU in a standalone warmed benchmark. All four tested sizes, from 64 KiB to 4 MiB, favored the CPU. Packed textures are an explicit experiment. Leave that switch off for the tested configuration.
 
+The CPU also finished sooner and used fewer calling-thread cycles in all 25 tested **standard and expanded** texture layouts on this system. At 1 MiB, median completion took 54–69 µs on the CPU and 4.29–4.44 ms through the Arc. Each layout used four warm-up pairs followed by 21 paired samples with alternating execution order, four deterministic inputs, and the same mapped RTX upload buffer. These results favor Single GPU for texture preparation on this Gen3 ×1 link. An in-game comparison is needed to quantify the frame-time effect. The CSV reports microseconds and CPU thread cycles for the median and 90th percentile. [Transfer measurements](benchmarks/rtx4070-a380-gen3x1.csv)
+
 ## Build and test
 
 Use an x64 Visual Studio developer shell with Git, Rust **1.98.1** for `x86_64-pc-windows-msvc`, the Windows SDK, and the DirectX Shader Compiler. Use a neutral checkout directory such as `D:\build\larp-arc-offload` for a public build. An upstream guard embeds the checkout directory in the executable.
