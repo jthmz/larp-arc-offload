@@ -294,6 +294,8 @@ internal static class JoeDashSetup
         var start = new ProcessStartInfo(ps, "-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File \"" + Path.Combine(cache, EntryPoint) + "\"");
         start.WorkingDirectory = cache;
         start.UseShellExecute = false;
+        // Let Windows PowerShell 5.1 discover its own inbox modules when launched from PowerShell 7.
+        start.EnvironmentVariables.Remove("PSModulePath");
         start.CreateNoWindow = true;
         start.RedirectStandardError = true;
         using (var child = Process.Start(start))

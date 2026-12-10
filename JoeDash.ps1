@@ -87,6 +87,7 @@ function Start-Stage([string]$Stage,[string]$Script,[string[]]$Options) {
     $info.Arguments = $quoted -join ' '
     $info.WorkingDirectory = $PSScriptRoot
     $info.UseShellExecute = $false
+    $info.EnvironmentVariables.Remove('PSModulePath')
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true

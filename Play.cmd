@@ -1,4 +1,6 @@
 @echo off
+setlocal
+set "PSModulePath="
 if "%~1"=="" (
     call "%~dp0Joe Dash.cmd"
     exit /b

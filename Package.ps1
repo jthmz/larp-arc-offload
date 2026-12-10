@@ -115,7 +115,7 @@ foreach ($name in $files) {
     }
 }
 $dest = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).FullName
-$out = Join-Path $dest 'JoeDash-v0.3.0-preview.1-windows-x64.zip'
+$out = Join-Path $dest 'JoeDash-v0.3.0-preview.2-windows-x64.zip'
 $id = [Guid]::NewGuid().ToString('N')
 $part = Join-Path $dest "$id.zip.tmp"
 $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)

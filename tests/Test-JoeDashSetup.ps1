@@ -18,6 +18,12 @@ $ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powersh
 $encoding = [Text.UTF8Encoding]::new($false)
 $fixture = @'
 $ErrorActionPreference = 'Stop'
+if (($env:PSModulePath -split ';') -contains $env:JOEDASH_QA_FOREIGN_MODULES) {
+    throw 'Windows PowerShell inherited the launching shell module search path.'
+}
+if ((Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.Length -ne 64) {
+    throw 'The Windows PowerShell hashing cmdlet is unavailable.'
+}
 [IO.File]::AppendAllText($env:JOEDASH_QA_MARKER, 'original ' + [Threading.Thread]::CurrentThread.GetApartmentState() + [Environment]::NewLine)
 if ($env:JOEDASH_QA_WAIT -eq '1') {
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
@@ -66,6 +72,8 @@ try {
 param($Exe,$Local,$Programs)
 $ErrorActionPreference = 'Stop'
 try {
+    $env:JOEDASH_QA_FOREIGN_MODULES = [IO.Path]::Combine($Local, 'Foreign Modules')
+    $env:PSModulePath = $env:JOEDASH_QA_FOREIGN_MODULES + ';' + $env:PSModulePath
     $assembly = [Reflection.Assembly]::LoadFile($Exe)
     $method = $assembly.GetType('JoeDashSetup').GetMethod('Run', [Reflection.BindingFlags]'NonPublic,Static')
     $code = $method.Invoke($null, [object[]]@($Local,$Programs))
@@ -133,7 +141,7 @@ try {
     New-TestPackage 'not-a-link' -1577123840 # Unix symlink mode 0xA1FF0000.
     Build-Fixture
     Invoke-Fixture 'Unsupported ZIP entry type'
-    Write-Output 'Passed hash refusal, STA launch, shortcut ownership and retention, cache reuse, tamper recovery, cancellation, single-instance behavior, traversal and symlink rejection.'
+    Write-Output 'Passed hash refusal, STA launch with Windows PowerShell modules, shortcut ownership and retention, cache reuse, tamper recovery, cancellation, single-instance behavior, traversal and symlink rejection.'
 } finally {
     $env:JOEDASH_QA_MARKER = $previousMarker
     $env:JOEDASH_QA_WAIT = $previousWait
