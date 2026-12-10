@@ -2,7 +2,7 @@
 # player's existing game directory, then use the same Arc installer as Play.
 [CmdletBinding()]
 param(
-    [string]$LarpRoot = (Join-Path $env:LOCALAPPDATA 'LarpCity-Secondary'),
+    [string]$LarpRoot = (Join-Path $env:LOCALAPPDATA 'LarpCity-JoeDash'),
     [string]$GameFolder,
     [string]$ArchivePath,
     [ValidateSet('Auto','NVIDIA','AMD')][string]$Edition = 'Auto'
@@ -76,7 +76,7 @@ try {
     }
     [IO.Directory]::Move($stock, $destination)
     & (Join-Path $PSScriptRoot 'Install.ps1') -LarpRoot $destination
-    Write-Host ("Ready. Start " + (Join-Path $destination 'series-x-secondary.cmd'))
+    Write-Host ("Ready. Start " + (Join-Path $destination $ArcEntryName))
 } finally {
     $scratch = Get-Item -LiteralPath $stage -ErrorAction SilentlyContinue
     if ($scratch -and $scratch.Parent.FullName -eq $parent -and $scratch.Name -match '^\.larp-setup-[0-9a-f]{32}$' -and

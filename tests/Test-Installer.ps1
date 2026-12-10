@@ -47,7 +47,7 @@ function Assert-RuntimeAssets([string]$Bin) {
 function Assert-LaunchModes {
     # Exercise the generated script through its process handoff without starting a game.
     $probe = Join-Path $scratch 'Launch [probe]'
-    $probeBin = Join-Path $probe 'bin-secondary'
+    $probeBin = Join-Path $probe 'bin-joe-dash'
     [void][IO.Directory]::CreateDirectory($probeBin)
     $probeLauncher = Join-Path $probeBin 'launch.ps1'
     [IO.File]::Copy((Join-Path $sideBin 'launch.ps1'), $probeLauncher)
@@ -56,42 +56,74 @@ function Assert-LaunchModes {
     if ($Edition -eq 'AMD') { [IO.File]::WriteAllText((Join-Path $probe 'options.ini'), 'fsr_fg_version = 3.1') }
     $harness = Join-Path $scratch 'process-handoff.ps1'
     [IO.File]::WriteAllText($harness, @'
-param([string]$Launcher, [switch]$SeriesS, [switch]$MoreTextures)
+param([string]$Launcher, [switch]$SeriesS, [switch]$MoreTextures, [switch]$PackedTextures, [switch]$Dashboard,
+      [switch]$SingleGpu, [string]$Resolution, [string]$DisplayMode, [string]$FpsPanel)
 $ErrorActionPreference = 'Stop'
 $env:LARP_LOG = 'error'
 $env:RUST_LOG = 'warn'
+$env:LARP_ARC_DETILE = '1'
+$env:LARP_SECONDARY_DETILE = '1'
 $env:LARP_SECONDARY_MORE_TEXTURES = 'inherited'
+$env:LARP_SECONDARY_PACKED_TEXTURES = 'inherited'
+$env:LARP_GPU_DASH = 'inherited'
+$env:LARP_RESOLUTION = 'inherited'
+$env:LARP_DISPLAY_MODE = 'inherited'
+$env:LARP_PERF_OVERLAY = 'inherited'
 function Start-Process {
     param($FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$PassThru, $RedirectStandardOutput, $RedirectStandardError)
     $captured = @{ arguments = $ArgumentList; logging = $env:LARP_LOG; secondary = $env:LARP_SECONDARY_DETILE;
-        more = $env:LARP_SECONDARY_MORE_TEXTURES; fsr = $env:LARP_FSR_FG_VERSION; executable = $FilePath }
+        more = $env:LARP_SECONDARY_MORE_TEXTURES; packed = $env:LARP_SECONDARY_PACKED_TEXTURES;
+        dashboard = $env:LARP_GPU_DASH; fsr = $env:LARP_FSR_FG_VERSION; executable = $FilePath;
+        legacy = $env:LARP_ARC_DETILE; resolution = $env:LARP_RESOLUTION;
+        display = $env:LARP_DISPLAY_MODE; fps = $env:LARP_PERF_OVERLAY }
     [IO.File]::WriteAllText($RedirectStandardOutput, ($captured | ConvertTo-Json -Compress))
     [IO.File]::WriteAllText($RedirectStandardError, '')
     $finished = [pscustomobject]@{ Handle = 0; ExitCode = 0 }
     $finished | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
     return $finished
 }
-& $Launcher -SeriesS:$SeriesS -MoreTextures:$MoreTextures
+$launchArgs = @{}
+foreach ($key in $PSBoundParameters.Keys) {
+    if ($key -ne 'Launcher') { $launchArgs[$key] = $PSBoundParameters[$key] }
+}
+& $Launcher @launchArgs
 '@)
     foreach ($mode in @(
         @{ console='series-x'; more=$false }, @{ console='series-x'; more=$true },
-        @{ console='series-s'; more=$false }, @{ console='series-s'; more=$true }
+        @{ console='series-s'; more=$false }, @{ console='series-s'; more=$true },
+        @{ console='series-x'; dashboard=$true }, @{ console='series-s'; packed=$true },
+        @{ console='series-x'; packed=$true; dashboard=$true; Resolution='720p' },
+        @{ console='series-x'; single=$true; Resolution='1080p'; DisplayMode='windowed'; FpsPanel='off' },
+        @{ console='series-x'; single=$true; dashboard=$true; Resolution='1440p'; DisplayMode='borderless'; FpsPanel='mini' },
+        @{ console='series-s'; single=$true; more=$true; packed=$true; Resolution='2160p'; FpsPanel='medium' }
     )) {
         $console = $mode.console
         $more = $mode.more
         $switches = @()
         if ($console -eq 'series-s') { $switches += '-SeriesS' }
         if ($more) { $switches += '-MoreTextures' }
+        if ($mode.packed) { $switches += '-PackedTextures' }
+        if ($mode.dashboard) { $switches += '-Dashboard' }
+        if ($mode.single) { $switches += '-SingleGpu' }
+        foreach ($option in 'Resolution','DisplayMode','FpsPanel') {
+            if ($mode[$option]) { $switches += "-$option", $mode[$option] }
+        }
         $diagnostics = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $harness $probeLauncher @switches 2>&1 | Out-String
         Assert-That ($LASTEXITCODE -eq 0) "Launcher probe failed for $console. $diagnostics"
-        $captured = [IO.File]::ReadAllText((Join-Path $probe 'logs\secondary-play.log')) | ConvertFrom-Json
+        $captured = [IO.File]::ReadAllText((Join-Path $probe 'logs\joe-dash-play.log')) | ConvertFrom-Json
         $arguments = @($captured.arguments)
         $index = [array]::IndexOf($arguments, '--console')
         Assert-That ($index -ge 0 -and $index -lt $arguments.Count - 1 -and $arguments[$index + 1] -eq $console) "Missing explicit --console $console."
         Assert-That (@($arguments | Where-Object { $_ -eq '--console' }).Count -eq 1) 'Launcher passed multiple console selectors.'
-        Assert-That ($captured.logging -eq 'info' -and $captured.secondary -eq '1') "Unexpected logging or secondary GPU configuration for $console."
-        if ($more) { Assert-That ($captured.more -ceq '1') 'The expanded texture switch did not reach the game.' }
+        Assert-That ($captured.logging -eq 'info' -and $null -eq $captured.legacy) "Unexpected logging or inherited legacy offload option for $console."
+        if ($mode.single) { Assert-That ($null -eq $captured.secondary) 'Single-GPU mode enabled the secondary worker.' }
+        else { Assert-That ($captured.secondary -ceq '1') 'Secondary mode did not request the worker.' }
+        if (!$mode.single -and ($more -or $mode.packed)) { Assert-That ($captured.more -ceq '1') 'The expanded texture switch did not reach the game.' }
         else { Assert-That ($null -eq $captured.more) 'The default launch inherited expanded texture mode.' }
+        Assert-That ($(if ($mode.packed -and !$mode.single) { $captured.packed -ceq '1' } else { $null -eq $captured.packed })) 'Unexpected packed texture mode.'
+        Assert-That ($(if ($mode.dashboard) { $captured.dashboard -ceq '1' } else { $null -eq $captured.dashboard })) 'Unexpected dashboard launch state.'
+        Assert-That ($captured.resolution -ceq $mode.Resolution -and $captured.display -ceq $mode.DisplayMode -and
+                     $captured.fps -ceq $mode.FpsPanel) 'Unexpected session resolution, display mode or FPS panel.'
         if ($Edition -eq 'AMD') { Assert-That ($captured.fsr -eq '3.1') 'The AMD launcher lost its frame generation option.' }
         Assert-That ($captured.executable -eq (Join-Path $probeBin 'larp.exe')) 'Launcher selected a different executable.'
     }
@@ -101,15 +133,20 @@ function Start-Process {
     foreach ($name in 'Play.ps1','Play.cmd','ArcPackage.ps1') { [IO.File]::Copy((Join-Path $package $name), (Join-Path $front $name)) }
     [IO.File]::WriteAllText((Join-Path $front 'Install.ps1'), 'param([string]$LarpRoot)')
     [IO.File]::WriteAllText($probeLauncher, @'
-param([switch]$SeriesS, [switch]$Intro, [switch]$MoreTextures)
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'forwarded.txt'), "$SeriesS,$Intro,$MoreTextures")
+param([switch]$SeriesS, [switch]$Intro, [switch]$MoreTextures, [switch]$PackedTextures, [switch]$Dashboard, [switch]$SingleGpu,
+      [string]$Resolution, [string]$DisplayMode, [string]$FpsPanel)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'forwarded.txt'), "$SeriesS,$Intro,$MoreTextures,$PackedTextures,$Dashboard,$SingleGpu,$Resolution,$DisplayMode,$FpsPanel")
 '@)
     $frontCmd = Join-Path $front 'Play.cmd'
     $forwarded = Join-Path $probeBin 'forwarded.txt'
     & $frontCmd -LarpRoot $probe | Out-Null
-    Assert-That ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($forwarded) -eq 'False,False,False') 'Play.cmd changed its default switches.'
-    & $frontCmd -LarpRoot $probe -SeriesS -Intro -MoreTextures | Out-Null
-    Assert-That ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($forwarded) -eq 'True,True,True') 'Play.cmd failed to forward explicit switches.'
+    Assert-That ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($forwarded) -eq 'False,False,False,False,False,False,,,') 'Play.cmd changed its default switches.'
+    & $frontCmd -LarpRoot $probe -SeriesS -Intro -MoreTextures -PackedTextures -Dashboard -SingleGpu -Resolution 1440p -DisplayMode borderless -FpsPanel mini | Out-Null
+    Assert-That ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($forwarded) -eq 'True,True,True,True,True,True,1440p,borderless,mini') 'Play.cmd failed to forward explicit switches.'
+    $shortcut = Join-Path $probe 'series-x-joe-dash.cmd'
+    [IO.File]::Copy($launcher, $shortcut)
+    & $shortcut -SingleGpu -Dashboard | Out-Null
+    Assert-That ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($forwarded) -eq 'False,False,False,False,True,True,,,') 'Installed shortcut did not target the Joe Dash executable directory.'
 }
 
 function Assert-Stock {
@@ -151,12 +188,15 @@ $scratch = Join-Path $tempParent "larp-installer-test-$testId"
 $owner = Join-Path $scratch '.test-owner'
 $root = Join-Path $scratch 'Larp [installer test]'
 $stockBin = Join-Path $root 'bin'
-$sideBin = Join-Path $root 'bin-secondary'
+$sideBin = Join-Path $root 'bin-joe-dash'
 $sideExe = Join-Path $sideBin 'larp.exe'
 $stockIni = Join-Path $stockBin 'fixture.ini'
 $sideIni = Join-Path $sideBin 'fixture.ini'
-$launcher = Join-Path $root 'series-x-secondary.cmd'
-$legacyFiles = @((Join-Path $root 'series-x-arc.cmd'), (Join-Path $root 'bin-arc\larp.exe'), (Join-Path $root 'bin-arc\.larp-arc-install.json'))
+$launcher = Join-Path $root 'series-x-joe-dash.cmd'
+$legacyFiles = @('series-x-arc.cmd','bin-arc\larp.exe','bin-arc\.larp-arc-install.json',
+                 'series-x-secondary.cmd','bin-secondary\larp.exe','bin-secondary\launch.ps1',
+                 'bin-secondary\.larp-secondary-install.json','logs\secondary-play.log','logs\secondary-play.log.err') |
+               ForEach-Object { Join-Path $root $_ }
 $settings = Join-Path $root 'options.ini'
 $markerText = 'Leave these settings in place.'
 $runtimeAssets = @{
@@ -168,8 +208,10 @@ $runtimeAssets = @{
 [IO.File]::WriteAllText($owner, $testId)
 try {
     [IO.Directory]::CreateDirectory($stockBin) | Out-Null
-    [IO.Directory]::CreateDirectory((Join-Path $root 'bin-arc')) | Out-Null
-    foreach ($path in $legacyFiles) { [IO.File]::WriteAllText($path, $markerText) }
+    foreach ($path in $legacyFiles) {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        [IO.File]::WriteAllText($path, $markerText)
+    }
     [IO.File]::WriteAllText($settings, $markerText)
     [IO.File]::WriteAllText($stockIni, $markerText)
     foreach ($item in $runtimeAssets.GetEnumerator()) {
@@ -210,7 +252,8 @@ try {
     Assert-RuntimeAssets $sideBin
     Assert-LaunchModes
     Assert-That (Test-Path -LiteralPath $launcher -PathType Leaf) 'The secondary GPU shortcut was not installed.'
-    $manifest = [IO.File]::ReadAllText((Join-Path $sideBin '.larp-secondary-install.json')) | ConvertFrom-Json
+    $manifest = [IO.File]::ReadAllText((Join-Path $sideBin '.larp-joe-dash-install.json')) | ConvertFrom-Json
+    Assert-That ($manifest.owner -ceq 'larp-joe-dash/windows-1.3.0/v1') 'The preview reused another release identifier.'
     Assert-That ($manifest.edition -eq $Edition) 'The installation recorded the wrong upstream edition.'
     $installedHash = Get-Hash $sideExe
     Assert-That ($installedHash -eq $payloadHash) "The installed binary differs from the intended $Edition build."
@@ -248,7 +291,7 @@ try {
         Assert-That (-not [IO.File]::Exists((Join-Path $sideBin $relative))) "Uninstall left the installed runtime asset $relative."
     }
     Assert-Stock
-    "Passed $Edition payload selection, X/S console and expanded texture modes, nested runtime copy/removal, conflict, version, repeat install/uninstall, and coexistence."
+    "Passed $Edition payload, X/S console, single/dual GPU, texture modes, F2, session picture settings, nested runtime copy/removal, install/uninstall and v0.2 coexistence."
 }
 finally {
     # Only the private fixture created above can be removed here.
