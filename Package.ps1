@@ -35,7 +35,8 @@ function Test-SourceArchive([string]$Path, [string]$Edition) {
         foreach ($name in 'Cargo.lock', 'Cargo.toml', 'LICENSE', 'rust-toolchain.toml',
                           'apps/larp/Cargo.toml', 'crates/larp-gpu/src/arc_layout.rs',
                           'crates/larp-gpu/src/arc_detile.hlsl', 'crates/larp-gpu/src/arc_compute.rs',
-                          'crates/larp-gpu/src/arc_stream.rs') {
+                          'crates/larp-gpu/src/arc_stream.rs', 'crates/larp-gpu/src/overlay/dash.rs',
+                          'crates/larp-gpu/src/dash_metrics.rs') {
             if (!$zip.GetEntry($name)) { throw "Missing $name in the patched Larp source archive." }
         }
         # The v1.3.0 Radeon branch has a GPU copy-heap implementation of its own.
@@ -85,6 +86,7 @@ function Add-Edition([string]$Edition, [string]$ExePath, [string]$SourcePath, [s
         $metadata = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
         if (!$metadata.Contains($pin.Commit.Substring(0,12))) { throw "$exe does not identify the $Edition upstream revision." }
         if (!$metadata.Contains($workerMarker)) { throw "$exe does not identify the secondary GPU patch." }
+        if (!$metadata.Contains('GPU dashboard toggled')) { throw "$exe is missing the F2 dashboard." }
         $sha = [Security.Cryptography.SHA256]::Create()
         try { $hex = [BitConverter]::ToString($sha.ComputeHash($binary)).Replace('-', '').ToLowerInvariant() }
         finally { $sha.Dispose() }
@@ -102,6 +104,7 @@ function Add-Edition([string]$Edition, [string]$ExePath, [string]$SourcePath, [s
 }
 
 $files = @(
+    'Joe Dash.cmd', 'JoeDash.ps1', 'JoeDash.xaml', 'Build-JoeDashSetup.ps1', 'bootstrap/JoeDashSetup.cs', 'tests/Test-JoeDashSetup.ps1',
     'README.md', 'LICENSE', 'UPSTREAM.txt', 'UPSTREAM-AMD.txt', 'Build.ps1', 'Package.ps1', 'patches/arc-offload.patch',
     'Install.cmd', 'Install.ps1', 'Play.cmd', 'Play.ps1', 'Uninstall.cmd', 'Uninstall.ps1',
     'ArcPackage.ps1', 'New-Setup.ps1', 'New-Setup.cmd', 'Compare-Logs.ps1', 'tests/Test-Installer.ps1'
@@ -112,7 +115,7 @@ foreach ($name in $files) {
     }
 }
 $dest = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).FullName
-$out = Join-Path $dest 'larp-arc-offload-v0.2.0-windows-x64.zip'
+$out = Join-Path $dest 'JoeDash-v0.3.0-preview.1-windows-x64.zip'
 $id = [Guid]::NewGuid().ToString('N')
 $part = Join-Path $dest "$id.zip.tmp"
 $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)

@@ -21,26 +21,42 @@ function Copy-ArcAsset([IO.FileSystemInfo]$Item, [string]$Destination) {
 function Build-ArcLauncher([string]$Stock) {
     $text = [IO.File]::ReadAllText($Stock)
     $anchor = '$env:LARP_DS_TRIGGERS = ''1'''
-    $arcEnv = '$env:LARP_SECONDARY_DETILE = ''1'''
-    $wideEnv = 'if ($MoreTextures) { $env:LARP_SECONDARY_MORE_TEXTURES = ''1'' }'
-    $params = 'param([switch]$Intro, [switch]$SeriesS, [switch]$MoreTextures)'
-    $logEnv = '$env:LARP_LOG = ''info'''
+    $options = @'
+if (!$SingleGpu) {
+    $env:LARP_SECONDARY_DETILE = '1'
+    if ($MoreTextures -or $PackedTextures) { $env:LARP_SECONDARY_MORE_TEXTURES = '1' }
+    if ($PackedTextures) { $env:LARP_SECONDARY_PACKED_TEXTURES = '1' }
+}
+if ($Dashboard) { $env:LARP_GPU_DASH = '1' }
+if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
+if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
+if ($FpsPanel) { $env:LARP_PERF_OVERLAY = $FpsPanel }
+$env:LARP_LOG = 'info'
+'@
+    $params = @'
+param(
+    [switch]$Intro, [switch]$SeriesS, [switch]$MoreTextures, [switch]$PackedTextures,
+    [switch]$Dashboard, [switch]$SingleGpu,
+    [ValidateSet('720p','1080p','1440p','2160p')][string]$Resolution,
+    [ValidateSet('windowed','borderless')][string]$DisplayMode,
+    [ValidateSet('off','mini','medium')][string]$FpsPanel
+)
+'@
     $stockConsole = "if (`$SeriesS) { `$args_ += @('--console', 'series-s') }"
     $explicitConsole = "`$args_ += @('--console', `$(if (`$SeriesS) { 'series-s' } else { 'series-x' }))"
     $header = 'if (Test-Path -LiteralPath $buildFile) { Write-Host ((Get-Content -LiteralPath $buildFile -TotalCount 1) + '' - official builds: github.com/larpcity/larp/releases'') }'
     $text = $text.Replace('param([switch]$Intro, [switch]$SeriesS)', $params)
-    $text = $text.Replace($anchor, (@($anchor,$arcEnv,$wideEnv,$logEnv) -join [Environment]::NewLine))
+    $text = $text.Replace($anchor, $anchor + [Environment]::NewLine + $options)
     $text = $text.Replace($stockConsole, $explicitConsole)
-    $text = $text.Replace('play.log','secondary-play.log')
-    $text = $text.Replace($header, 'Write-Host ''Larp v1.3.0 with community secondary GPU texture streaming''')
+    $text = $text.Replace('play.log','joe-dash-play.log')
+    $text = $text.Replace($header, 'Write-Host ''Larp v1.3.0 with Joe Dash''')
     # Powershell wildcard expansion would misread literal brackets in library paths.
     $text = $text.Replace('Test-Path $','Test-Path -LiteralPath $').Replace('Get-Content $','Get-Content -LiteralPath $')
     $text = $text.Replace('Set-Location $here','Set-Location -LiteralPath $here')
     $text = $text.Replace('Get-Content "$log.err" | Add-Content $log','Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log')
-    if (!$text.Contains($params) -or !$text.Contains($arcEnv) -or !$text.Contains($wideEnv) -or
-        !$text.Contains($logEnv) -or !$text.Contains($explicitConsole) -or !$text.Contains('''secondary-play.log''') -or
-        !$text.Contains('community secondary GPU')) {
-        throw 'Could not prepare the secondary GPU launcher from the verified stock version.'
+    if (!$text.Contains($params) -or !$text.Contains($options) -or !$text.Contains($explicitConsole) -or
+        !$text.Contains('''joe-dash-play.log''') -or !$text.Contains('with Joe Dash')) {
+        throw 'Could not prepare the Joe Dash launcher from the verified stock version.'
     }
     $errors = $null
     $null = [Management.Automation.Language.Parser]::ParseInput($text,[ref]$null,[ref]$errors)
@@ -60,13 +76,13 @@ try {
     $payload = Get-ArcChild $PSScriptRoot $edition.Payload
     $expected = [IO.File]::ReadAllText((Get-ArcChild $PSScriptRoot ($edition.Payload + '.sha256'))).Trim()
     if ($expected -notmatch '^[a-f0-9]{64}$' -or (Get-ArcHash $payload) -ne $expected) { throw "The packaged $($edition.Name) executable does not match its SHA-256 digest." }
-    $arc = Get-ArcChild $root 'bin-secondary'
+    $arc = Get-ArcChild $root $ArcBinName
     $entry = Get-ArcChild $root $ArcEntryName
 
     if (Test-Path -LiteralPath $arc) {
         $manifest = Get-ArcManifest $arc
         $binary = @($manifest.files | Where-Object { $_.path -eq 'larp.exe' })[0]
-        if ($manifest.edition -ne $edition.Name -or $binary.sha256 -ne $expected) { throw 'A different secondary GPU build is installed. Uninstall that build before replacing it.' }
+        if ($manifest.edition -ne $edition.Name -or $binary.sha256 -ne $expected) { throw 'A different Joe Dash build is installed. Uninstall that build before replacing it.' }
         $launcher = @($manifest.files | Where-Object { $_.path -eq 'launch.ps1' })[0]
         if ($launcher.sha256 -ne (Get-ArcTextHash (Build-ArcLauncher $stock)) -or $manifest.entryHash -ne (Get-ArcTextHash $ArcEntryText)) {
             throw 'Installed launcher ownership record differs from this package.'
@@ -82,19 +98,19 @@ try {
         }
         if ([IO.File]::Exists($entry)) {
             if ((Get-ArcHash $entry) -ne $manifest.entryHash) { throw "A modified launcher occupies $entry" }
-            Write-Host "$($edition.Name) secondary GPU build already installed in $arc"
+            Write-Host "$($edition.Name) Joe Dash build already installed in $arc"
             return
         }
         # Interrupted after publishing the runtime: recreate only the missing entry.
     } elseif (Test-Path -LiteralPath $entry) { throw "A launcher already occupies $entry" }
 
-    $stageName = '.larp-secondary-stage-' + [Guid]::NewGuid().ToString('N')
+    $stageName = '.larp-joe-dash-stage-' + [Guid]::NewGuid().ToString('N')
     $stagePath = Get-ArcChild $root $stageName
     $stage = (New-Item -ItemType Directory -Path $stagePath -ErrorAction Stop).FullName
     $entryTmp = [IO.Path]::Combine($stage,$ArcEntryName)
     [IO.File]::WriteAllText($entryTmp,$ArcEntryText,[Text.Encoding]::ASCII)
     if (!(Test-Path -LiteralPath $arc)) {
-        $staged = [IO.Path]::Combine($stage,'bin-secondary')
+        $staged = [IO.Path]::Combine($stage,$ArcBinName)
         $null = [IO.Directory]::CreateDirectory($staged)
         $assets = (Get-Item -LiteralPath $base).GetFileSystemInfos()
         foreach ($item in $assets) {
@@ -113,7 +129,7 @@ try {
         [IO.Directory]::Move($staged,$arc)
     } elseif ((Get-ArcHash $entryTmp) -ne $manifest.entryHash) { throw 'Stored launcher hash differs from this package.' }
     [IO.File]::Move($entryTmp,$entry)
-    Write-Host "Installed $($edition.Name) secondary GPU launcher: $entry"
+    Write-Host "Installed $($edition.Name) Joe Dash launcher: $entry"
 } finally {
     try {
         if ($stage -and [IO.Directory]::Exists($stage)) {

@@ -1,8 +1,14 @@
 diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
-index a5fa043..b83d101 100644
+index a5fa043fca0bbe4d6749904313ee5ff6e091977b..546ed36104379a591461c032a5fa2f2cbe4ab03b 100644
 --- a/crates/larp-gpu/Cargo.toml
 +++ b/crates/larp-gpu/Cargo.toml
-@@ -22,6 +22,7 @@ windows = { workspace = true, features = [
+@@ -17,11 +17,12 @@ anyhow.workspace = true
+ larp-formats.workspace = true
+ larp-pipeline.workspace = true
+ larp-shader.workspace = true
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
++windows-sys = { workspace = true, features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+ windows = { workspace = true, features = [
      "Win32_Devices_Display",
      "Win32_Graphics_Direct3D",
      "Win32_Graphics_Direct3D_Fxc",
@@ -12,10 +18,10 @@ index a5fa043..b83d101 100644
      "Win32_Graphics_Dxgi_Common",
 diff --git a/crates/larp-gpu/src/arc_compute.rs b/crates/larp-gpu/src/arc_compute.rs
 new file mode 100644
-index 0000000..fcc6d4c
+index 0000000000000000000000000000000000000000..a91aa8c7044fe8631dc52f8e9261d35cca1122e3
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_compute.rs
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,641 @@
 +//! Verified D3D11 tile conversion on a physical GPU separate from the renderer.
 +
 +use std::cmp::Reverse;
@@ -303,14 +309,20 @@ index 0000000..fcc6d4c
 +    fn self_check(&mut self) -> Result<()> {
 +        // Odd dimensions and padded rows exercise partial thread groups, all
 +        // Load/Store widths, swizzled addresses and the host's row-copy path.
-+        for (block, element_bytes, swizzle) in [
-+            (1, 4, Swizzle::SW_4KB_S),
-+            (4, 8, Swizzle::SW_256B_S),
-+            (4, 16, Swizzle::SW_4KB_D),
++        let packed = crate::arc_stream::packed_requested();
++        for (block, element_bytes, width, swizzle) in [
++            (1, 4, 113, Swizzle::SW_4KB_S),
++            (4, 8, 113, Swizzle::SW_256B_S),
++            (4, 16, 113, Swizzle::SW_4KB_D),
++            (1, 1, 116, Swizzle::SW_256B_D),
++            (1, 2, 114, Swizzle::SW_4KB_S),
 +        ] {
++            if element_bytes < 4 && !packed {
++                continue;
++            }
 +            let layout = Layout::new(&Desc {
 +                dimension: Dimension::Tex2d,
-+                width: 113,
++                width,
 +                height: 77,
 +                depth: 1,
 +                mips: 1,
@@ -327,7 +339,12 @@ index 0000000..fcc6d4c
 +                    (seed >> 24) as u8
 +                })
 +                .collect();
-+            let plan = Plan::new(&layout, 0, 0, source.len()).ok_or(E_FAIL)?;
++            let plan = if element_bytes < 4 {
++                Plan::with_narrow(&layout, 0, 0, source.len(), true)
++            } else {
++                Plan::new(&layout, 0, 0, source.len())
++            }
++            .ok_or(E_FAIL)?;
 +            let pitch = plan.row_bytes + 32;
 +            let size = pitch * plan.rows;
 +            let mut expected = vec![0xa9; size];
@@ -516,10 +533,12 @@ index 0000000..fcc6d4c
 +        state.worker = match Worker::create(primary, &mut state.rejected) {
 +            Ok(worker) => {
 +                state.unavailable_for = None;
++                crate::overlay::dash::set_worker(worker.adapter, &worker.name);
 +                Some(worker)
 +            }
 +            Err(error) => {
 +                state.unavailable_for = Some(primary);
++                crate::overlay::dash::worker_failed();
 +                tracing::warn!(%error, "detiling: no verified secondary GPU available, using CPU");
 +                None
 +            }
@@ -530,6 +549,7 @@ index 0000000..fcc6d4c
 +    };
 +    let start = Instant::now();
 +    if let Err(error) = worker.dispatch(plan, src, dst, pitch, output_size) {
++        crate::overlay::dash::worker_failed();
 +        tracing::warn!(adapter = %worker.name, %error, "detiling: secondary GPU transfer failed, using CPU");
 +        let failed = state.worker.take().unwrap();
 +        state.rejected.push((failed.adapter, Some(failed.copied)));
@@ -537,6 +557,7 @@ index 0000000..fcc6d4c
 +    }
 +    let now = Instant::now();
 +    let elapsed = now.duration_since(start);
++    crate::overlay::dash::completed(output_size, elapsed);
 +    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
 +    let slow = elapsed >= SLOW_TRANSFER
 +        && worker
@@ -566,6 +587,7 @@ index 0000000..fcc6d4c
 +    let window_length = now.duration_since(window.started);
 +    if window_length >= REPORT_INTERVAL {
 +        tracing::info!(adapter = %worker.name, completed_jobs = window.jobs,
++            packed_total = crate::arc_stream::packed_completed(),
 +            compact_mib = window.bytes as f64 / 1_048_576.0,
 +            worker_ms = window.worker_time.as_secs_f64() * 1000.0,
 +            window_seconds = window_length.as_secs_f64(),
@@ -643,7 +665,7 @@ index 0000000..fcc6d4c
 +}
 diff --git a/crates/larp-gpu/src/arc_detile.hlsl b/crates/larp-gpu/src/arc_detile.hlsl
 new file mode 100644
-index 0000000..aa68057
+index 0000000000000000000000000000000000000000..aa68057677ab527004b62039d0285d38300a73b6
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_detile.hlsl
 @@ -0,0 +1,42 @@
@@ -691,10 +713,10 @@ index 0000000..aa68057
 +}
 diff --git a/crates/larp-gpu/src/arc_layout.rs b/crates/larp-gpu/src/arc_layout.rs
 new file mode 100644
-index 0000000..933c881
+index 0000000000000000000000000000000000000000..295f6c9fbd860404ce3c3bda9542ada1b8624329
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_layout.rs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,275 @@
 +//! One independent streamed mip for the secondary adapter. Derive the console's
 +//! intra-tile swizzle from the host layout's address calculation, so the shader
 +//! needs neither a copy of the addrlib tables nor per-element CPU work.
@@ -713,11 +735,25 @@ index 0000000..933c881
 +
 +impl Plan {
 +    pub(crate) fn new(layout: &Layout, mip: u32, slice: u32, source_len: usize) -> Option<Self> {
++        Self::with_narrow(layout, mip, slice, source_len, false)
++    }
++
++    pub(crate) fn with_narrow(
++        layout: &Layout,
++        mip: u32,
++        slice: u32,
++        source_len: usize,
++        allow_narrow: bool,
++    ) -> Option<Self> {
 +        let d = &layout.desc;
 +        let m = layout.mips.get(mip as usize)?;
 +        let [tile_width, tile_height, tile_depth] = layout.block;
++        let elements_per_word = match (d.block, d.element_bytes) {
++            (1, 1 | 2) if allow_narrow => 4 / d.element_bytes,
++            (4, 8 | 16) | (1, 4 | 8 | 16) => 1,
++            _ => return None,
++        };
 +        if d.dimension != Dimension::Tex2d
-+            || !matches!((d.block, d.element_bytes), (4, 8 | 16) | (1, 4 | 8 | 16))
 +            || d.samples != 1
 +            || !matches!(
 +                d.swizzle,
@@ -735,6 +771,8 @@ index 0000000..933c881
 +            || tile_depth != 1
 +            || !tile_width.is_power_of_two()
 +            || !tile_height.is_power_of_two()
++            || tile_width < elements_per_word
++            || !m.width.is_multiple_of(elements_per_word)
 +            || m.width > m.pitch
 +            || m.height > m.rows
 +            || !m.pitch.is_multiple_of(tile_width)
@@ -744,6 +782,19 @@ index 0000000..933c881
 +        }
 +
 +        let base = layout.offset(mip, 0, 0, slice).ok()?;
++        // A single aligned raw-buffer dword handles adjacent narrow texels.
++        // With these non-XOR address patterns, checking the low X address bits
++        // proves that every packed group is contiguous. Reject partial words.
++        for x in 1..elements_per_word {
++            if layout.offset(mip, x, 0, slice).ok()?.checked_sub(base)?
++                != u64::from(x * d.element_bytes)
++            {
++                return None;
++            }
++        }
++        let word_width = m.width / elements_per_word;
++        let words_per_tile = tile_width / elements_per_word;
++        let shader_element_bytes = d.element_bytes * elements_per_word;
 +        // All source and destination offsets in ByteAddressBuffer are u32.
 +        let bytes = m.pitch.checked_mul(m.rows)?.checked_mul(d.element_bytes)?;
 +        let start = usize::try_from(base).ok()?;
@@ -762,7 +813,11 @@ index 0000000..933c881
 +                if value >= extent {
 +                    break;
 +                }
-+                let (x, y) = if axis == 0 { (value, 0) } else { (0, value) };
++                let (x, y) = if axis == 0 {
++                    (value * elements_per_word, 0)
++                } else {
++                    (0, value)
++                };
 +                let offset = layout.offset(mip, x, y, slice).ok()?.checked_sub(base)?;
 +                if !offset.is_power_of_two() || offset >= layout.alignment || bit >= 8 {
 +                    return None;
@@ -771,21 +826,21 @@ index 0000000..933c881
 +            }
 +            Some(shifts)
 +        };
-+        let x_shifts = basis(0, tile_width, m.width)?;
++        let x_shifts = basis(0, words_per_tile, word_width)?;
 +        let y_shifts = basis(1, tile_height, m.height)?;
 +        Some(Self {
 +            source: start..end,
 +            constants: [
-+                m.width,
++                word_width,
 +                m.height,
-+                d.element_bytes,
++                shader_element_bytes,
 +                m.pitch / tile_width,
-+                tile_width.ilog2(),
++                words_per_tile.ilog2(),
 +                tile_height.ilog2(),
 +                x_shifts,
 +                y_shifts,
 +            ],
-+            groups: [m.width.div_ceil(8), m.height.div_ceil(8)],
++            groups: [word_width.div_ceil(8), m.height.div_ceil(8)],
 +            row_bytes: usize::try_from(m.width.checked_mul(d.element_bytes)?).ok()?,
 +            rows: m.height as usize,
 +        })
@@ -833,11 +888,13 @@ index 0000000..933c881
 +            Swizzle::SW_64KB_S,
 +            Swizzle::SW_64KB_D,
 +        ] {
-+            for (block, element_bytes) in [(4, 8), (4, 16), (1, 4), (1, 8), (1, 16)] {
++            for (block, element_bytes) in [(4, 8), (4, 16), (1, 4), (1, 8), (1, 16), (1, 1), (1, 2)]
++            {
 +                let layout = Layout::new(&Desc {
 +                    swizzle,
 +                    block,
 +                    element_bytes,
++                    width: if element_bytes < 4 { 536 } else { desc().width },
 +                    ..desc()
 +                })
 +                .unwrap();
@@ -850,7 +907,18 @@ index 0000000..933c881
 +                    .collect();
 +                for mip in 0..layout.first_tail_mip {
 +                    for slice in 0..layout.slices {
-+                        let p = Plan::new(&layout, mip, slice, source.len()).unwrap();
++                        let width = layout.mips[mip as usize].width;
++                        if element_bytes < 4 {
++                            assert!(Plan::new(&layout, mip, slice, source.len()).is_none());
++                            if !(width * element_bytes).is_multiple_of(4) {
++                                assert!(
++                                    Plan::with_narrow(&layout, mip, slice, source.len(), true)
++                                        .is_none()
++                                );
++                                continue;
++                            }
++                        }
++                        let p = Plan::with_narrow(&layout, mip, slice, source.len(), true).unwrap();
 +                        let [width, height, stride, tiles, sx, sy, ax, ay] = p.constants;
 +                        let region = &source[p.source.clone()];
 +                        assert_eq!(p.groups, [width.div_ceil(8), height.div_ceil(8)]);
@@ -876,7 +944,10 @@ index 0000000..933c881
 +                            actual == expected,
 +                            "{swizzle:?}, block {block}, {element_bytes} B, mip {mip}, slice {slice}"
 +                        );
-+                        assert!(Plan::new(&layout, mip, slice, p.source.end - 1).is_none());
++                        assert!(
++                            Plan::with_narrow(&layout, mip, slice, p.source.end - 1, true)
++                                .is_none()
++                        );
 +                    }
 +                }
 +                assert!(Plan::new(&layout, layout.first_tail_mip, 0, source.len()).is_none());
@@ -923,13 +994,14 @@ index 0000000..933c881
 +}
 diff --git a/crates/larp-gpu/src/arc_stream.rs b/crates/larp-gpu/src/arc_stream.rs
 new file mode 100644
-index 0000000..21eafba
+index 0000000000000000000000000000000000000000..b12cc61572e6335e92ea620eaaed6499a50afc62
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_stream.rs
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,234 @@
 +//! Opt-in secondary-adapter work for streamed texture uploads.
 +
 +use std::sync::LazyLock;
++use std::sync::atomic::{AtomicU64, Ordering};
 +
 +use larp_formats::texture::Layout;
 +
@@ -940,6 +1012,7 @@ index 0000000..21eafba
 +struct Coverage {
 +    min_bytes: usize,
 +    more_textures: bool,
++    packed_textures: bool,
 +}
 +static COVERAGE: LazyLock<Option<Coverage>> = LazyLock::new(|| {
 +    let flag =
@@ -949,20 +1022,34 @@ index 0000000..21eafba
 +    }
 +    let more_textures =
 +        std::env::var_os("LARP_SECONDARY_MORE_TEXTURES").is_some_and(|value| value == "1");
++    let packed_textures = more_textures
++        && std::env::var_os("LARP_SECONDARY_PACKED_TEXTURES").is_some_and(|value| value == "1");
 +    let min_bytes = if more_textures { 64 * 1024 } else { 256 * 1024 };
 +    tracing::info!(
 +        more_textures,
++        packed_textures,
 +        min_bytes,
 +        "secondary GPU texture offload requested"
 +    );
 +    Some(Coverage {
 +        min_bytes,
 +        more_textures,
++        packed_textures,
 +    })
 +});
 +
 +pub(crate) fn enabled() -> bool {
 +    COVERAGE.is_some()
++}
++
++pub(crate) fn packed_requested() -> bool {
++    COVERAGE.as_ref().is_some_and(|mode| mode.packed_textures)
++}
++
++static PACKED_COMPLETED: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn packed_completed() -> u64 {
++    PACKED_COMPLETED.load(Ordering::Relaxed)
 +}
 +
 +pub(crate) fn detile(layout: &Layout, tiled: &[u8], part: &Part, linear: &mut [u8]) -> bool {
@@ -972,7 +1059,13 @@ index 0000000..21eafba
 +    if linear.len() < mode.min_bytes || (layout.desc.block != 4 && !mode.more_textures) {
 +        return false;
 +    }
-+    let Some(plan) = Plan::new(layout, part.mip, part.slice, tiled.len()) else {
++    let Some(plan) = Plan::with_narrow(
++        layout,
++        part.mip,
++        part.slice,
++        tiled.len(),
++        mode.packed_textures,
++    ) else {
 +        return false;
 +    };
 +    let pitch = part.footprint.Footprint.RowPitch as usize;
@@ -989,7 +1082,11 @@ index 0000000..21eafba
 +    };
 +    // SAFETY: the host keeps the render device alive. Its adapter must be excluded.
 +    let primary = unsafe { host.device.GetAdapterLuid() };
-+    crate::arc_compute::try_detile(&plan, tiled, linear, pitch, primary)
++    let completed = crate::arc_compute::try_detile(&plan, tiled, linear, pitch, primary);
++    if completed && layout.desc.element_bytes < 4 && PACKED_COMPLETED.fetch_add(1, Ordering::Relaxed) == 0 {
++        tracing::info!(element_bytes = layout.desc.element_bytes, output_bytes = bytes, "first packed game texture completed");
++    }
++    completed
 +}
 +
 +#[cfg(test)]
@@ -1045,8 +1142,11 @@ index 0000000..21eafba
 +            );
 +            let compressed = compare_dispatches_to_cpu(primary, 4, 1021, 691, &[8, 16]);
 +            let uncompressed = compare_dispatches_to_cpu(primary, 1, 255, 171, &[4, 8, 16]);
++            // Both the base and first mip have whole dwords on each row;
++            // the dimensions still cross macro-tiles and partial thread groups.
++            let packed = compare_dispatches_to_cpu(primary, 1, 264, 171, &[1, 2]);
 +            eprintln!(
-+                "{compressed} block-compressed and {uncompressed} uncompressed secondary dispatches matched CPU bytes including row padding, with {name} as the render adapter."
++                "{compressed} block-compressed, {uncompressed} uncompressed, and {packed} packed secondary dispatches matched CPU bytes including row padding, with {name} as the render adapter."
 +            );
 +            tested.push(primary);
 +            if tested.len() == 2 {
@@ -1100,7 +1200,8 @@ index 0000000..21eafba
 +                    .collect();
 +                for mip in 0..layout.first_tail_mip.min(2) {
 +                    for slice in 0..2 {
-+                        let plan = Plan::new(&layout, mip, slice, tiled.len()).unwrap();
++                        let plan =
++                            Plan::with_narrow(&layout, mip, slice, tiled.len(), true).unwrap();
 +                        let pitch = plan.row_bytes.next_multiple_of(256) + 256;
 +                        let span = (plan.rows - 1) * pitch + plan.row_bytes;
 +                        let mut expected = vec![0x93; span];
@@ -1131,22 +1232,421 @@ index 0000000..21eafba
 +        cases
 +    }
 +}
+diff --git a/crates/larp-gpu/src/dash_metrics.rs b/crates/larp-gpu/src/dash_metrics.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbfd228ea33b35733ade943de8483491d6e37587
+--- /dev/null
++++ b/crates/larp-gpu/src/dash_metrics.rs
+@@ -0,0 +1,319 @@
++//! Dashboard-only Windows counters. The render thread copies the last sample;
++//! PDH, PnP and the one-second sampling interval all live on a separate thread.
++
++use std::ptr::{null, null_mut};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use windows::Win32::Devices::Display::{
++    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
++    DISPLAYCONFIG_DEVICE_INFO_HEADER, DisplayConfigGetDeviceInfo,
++};
++use windows::Win32::Foundation::LUID;
++use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
++    CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_PropertyW, CM_Locate_DevNodeW, CR_SUCCESS,
++};
++use windows_sys::Win32::Devices::Properties::{
++    DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32,
++};
++use windows_sys::Win32::Foundation::DEVPROPKEY;
++use windows_sys::Win32::System::Performance::*;
++
++type AdapterId = (i32, u32);
++type Targets = [Option<AdapterId>; 2];
++const PERIOD: Duration = Duration::from_secs(1);
++const IDLE: Duration = Duration::from_secs(3);
++
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct DashMetrics {
++    pub render: AdapterMetrics,
++    pub worker: AdapterMetrics,
++}
++
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct AdapterMetrics {
++    /// Busiest Windows GPU engine for this process and adapter; None means unavailable.
++    pub engine_pct: Option<f32>,
++    /// Negotiated Windows PCI endpoint link. Upstream bridges are never queried.
++    pub pcie: Option<PcieLink>,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct PcieLink {
++    pub generation: u32,
++    pub width: u32,
++}
++
++#[derive(Default)]
++struct Shared {
++    targets: Targets,
++    last_request: Option<Instant>,
++    running: bool,
++    metrics: DashMetrics,
++}
++
++static SHARED: std::sync::LazyLock<Mutex<Shared>> =
++    std::sync::LazyLock::new(|| Mutex::new(Shared::default()));
++
++pub(crate) fn snapshot(
++    render_luid: Option<AdapterId>,
++    worker_luid: Option<AdapterId>,
++) -> DashMetrics {
++    let Ok(mut shared) = SHARED.try_lock() else {
++        return DashMetrics::default();
++    };
++    let targets = [render_luid, worker_luid];
++    if shared.targets != targets || shared.last_request.is_none_or(|t| t.elapsed() > IDLE) {
++        shared.metrics = DashMetrics::default();
++    }
++    shared.targets = targets;
++    shared.last_request = Some(Instant::now());
++    if !shared.running && targets != [None, None] {
++        shared.running = std::thread::Builder::new()
++            .name("dashboard GPU counters".into())
++            .spawn(sample)
++            .is_ok();
++    }
++    shared.metrics
++}
++
++fn sample() {
++    let mut query = None;
++    let mut retry = Instant::now();
++    let mut link_targets = [None, None];
++    let mut links = [None, None];
++    let mut refresh_links = Instant::now();
++    loop {
++        let targets = {
++            let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
++            if shared.last_request.is_none_or(|t| t.elapsed() > IDLE)
++                || shared.targets == [None, None]
++            {
++                shared.running = false;
++                shared.metrics = DashMetrics::default();
++                return;
++            }
++            shared.targets
++        };
++        let now = Instant::now();
++        if query.is_none() && now >= retry {
++            query = EngineQuery::open();
++            retry = now + Duration::from_secs(10);
++        }
++        let usage = query.as_ref().map(|q| q.read(targets)).unwrap_or_default();
++        if now >= refresh_links || targets != link_targets {
++            links = targets.map(|id| id.and_then(endpoint_link));
++            link_targets = targets;
++            refresh_links = now + Duration::from_secs(5);
++        }
++        {
++            let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
++            if shared.targets == targets {
++                shared.metrics = DashMetrics {
++                    render: AdapterMetrics {
++                        engine_pct: usage[0],
++                        pcie: links[0],
++                    },
++                    worker: AdapterMetrics {
++                        engine_pct: usage[1],
++                        pcie: links[1],
++                    },
++                };
++            }
++        }
++        std::thread::sleep(PERIOD);
++    }
++}
++
++struct EngineQuery {
++    query: PDH_HQUERY,
++    counter: PDH_HCOUNTER,
++}
++
++impl Drop for EngineQuery {
++    fn drop(&mut self) {
++        unsafe { PdhCloseQuery(self.query) };
++    }
++}
++
++impl EngineQuery {
++    fn open() -> Option<Self> {
++        let mut query = null_mut();
++        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 {
++            return None;
++        }
++        let mut result = Self {
++            query,
++            counter: null_mut(),
++        };
++        let path: Vec<u16> = format!(
++            r"\GPU Engine(pid_{}_*)\Utilization Percentage",
++            std::process::id()
++        )
++        .encode_utf16()
++        .chain([0])
++        .collect();
++        (unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut result.counter) } == 0)
++            .then_some(result)
++    }
++
++    fn read(&self, targets: Targets) -> [Option<f32>; 2] {
++        let mut result: [Option<f32>; 2] = [None, None];
++        let (mut bytes, mut count) = (0, 0);
++        // PDH owns the query/counter. A rate requires two distinct collection times.
++        if unsafe { PdhCollectQueryData(self.query) } != 0
++            || unsafe {
++                PdhGetFormattedCounterArrayW(
++                    self.counter,
++                    PDH_FMT_DOUBLE,
++                    &mut bytes,
++                    &mut count,
++                    null_mut(),
++                )
++            } != PDH_MORE_DATA
++            || bytes == 0
++            || bytes > 8 * 1024 * 1024
++        {
++            return result;
++        }
++        // The variable-size name strings follow the item headers in this same aligned buffer.
++        let items = (bytes as usize).div_ceil(size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
++        let mut storage = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); items];
++        if unsafe {
++            PdhGetFormattedCounterArrayW(
++                self.counter,
++                PDH_FMT_DOUBLE,
++                &mut bytes,
++                &mut count,
++                storage.as_mut_ptr(),
++            )
++        } != 0
++        {
++            return result;
++        }
++        for item in storage.iter().take(count as usize) {
++            if !matches!(
++                item.FmtValue.CStatus,
++                PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
++            ) || item.szName.is_null()
++            {
++                continue;
++            }
++            // SAFETY: successful PDH_FMT_DOUBLE array contains null-terminated names and doubles.
++            let Ok(name) = (unsafe { windows::core::PCWSTR(item.szName).to_string() }) else {
++                continue;
++            };
++            let Some(id) = engine_adapter(&name, std::process::id()) else {
++                continue;
++            };
++            let pct = unsafe { item.FmtValue.Anonymous.doubleValue };
++            if !pct.is_finite() || pct < 0.0 {
++                continue;
++            }
++            for (slot, target) in result.iter_mut().zip(targets) {
++                if target == Some(id) {
++                    *slot = Some(slot.unwrap_or(0.0).max(pct.min(100.0) as f32));
++                }
++            }
++        }
++        result
++    }
++}
++
++fn engine_adapter(instance: &str, pid: u32) -> Option<AdapterId> {
++    let mut parts = instance.split('_');
++    if parts.next()? != "pid"
++        || parts.next()?.parse::<u32>().ok()? != pid
++        || parts.next()? != "luid"
++    {
++        return None;
++    }
++    let mut hex = || u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok();
++    let id = (hex()? as i32, hex()?);
++    if parts.next()? != "phys" {
++        return None;
++    }
++    parts.next()?.parse::<u32>().ok()?;
++    if parts.next()? != "eng" {
++        return None;
++    }
++    parts.next()?.parse::<u32>().ok()?;
++    Some(id)
++}
++
++fn endpoint_link((high, low): AdapterId) -> Option<PcieLink> {
++    let mut packet = DISPLAYCONFIG_ADAPTER_NAME {
++        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
++            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
++            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
++            adapterId: LUID {
++                HighPart: high,
++                LowPart: low,
++            },
++            id: 0,
++        },
++        ..Default::default()
++    };
++    // Look up the exact LUID's interface and device instance. Never walk to its PCI parent.
++    if unsafe { DisplayConfigGetDeviceInfo(&mut packet.header) } != 0 {
++        return None;
++    }
++    let mut instance = [0u16; 256];
++    let mut bytes = size_of_val(&instance) as u32;
++    let (mut ty, mut node) = (0, 0);
++    if unsafe {
++        CM_Get_Device_Interface_PropertyW(
++            packet.adapterDevicePath.as_ptr(),
++            &DEVPKEY_Device_InstanceId,
++            &mut ty,
++            instance.as_mut_ptr().cast(),
++            &mut bytes,
++            0,
++        )
++    } != CR_SUCCESS
++        || ty != DEVPROP_TYPE_STRING
++    {
++        return None;
++    }
++    if unsafe { CM_Locate_DevNodeW(&mut node, instance.as_ptr(), 0) } != CR_SUCCESS {
++        return None;
++    }
++    // PCI endpoint keys from Windows SDK pciprop.h; 9 and 10 are the current speed and width.
++    let read = |pid| {
++        let key = DEVPROPKEY {
++            fmtid: windows_sys::core::GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62),
++            pid,
++        };
++        let (mut value, mut ty, mut bytes) = (0u32, 0, 4);
++        (unsafe {
++            CM_Get_DevNode_PropertyW(node, &key, &mut ty, (&raw mut value).cast(), &mut bytes, 0)
++        } == CR_SUCCESS
++            && ty == DEVPROP_TYPE_UINT32
++            && bytes == 4
++            && value > 0)
++            .then_some(value)
++    };
++    let generation = read(9)?;
++    let width = read(10)?;
++    ((1..=7).contains(&generation) && matches!(width, 1 | 2 | 4 | 8 | 12 | 16 | 32))
++        .then_some(PcieLink { generation, width })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn matches_gpu_engine_pid_and_both_luid_halves() {
++        let name = "pid_125_luid_0xffffffff_0x0000beef_phys_0_eng_4_engtype_Compute";
++        assert_eq!(engine_adapter(name, 125), Some((-1, 0xbeef)));
++        assert_eq!(engine_adapter(name, 12), None);
++        assert_eq!(
++            engine_adapter(&name.replace("_eng_4", "_pool_4"), 125),
++            None
++        );
++        assert_ne!(
++            engine_adapter(&name.replace("0xffffffff", "0x00000000"), 125),
++            engine_adapter(name, 125)
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 00676d0809021dcddbdaadd8af5a2866c634d32e..5f737e86acfc5dc5e0f1ae92456ce92a14b86f30 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -922,6 +922,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth
+ /// `title_list`: the frame's depth and motion vectors are copied where the
+ /// dispatch stands, and its camera is read.
+ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
++    report_drive_qa_camera(d);
+     // Streamline's frame generation (`crate::slfg`) tags the same copies.
+     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+         return;
+@@ -979,6 +980,31 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+     PENDING_ANY.store(true, Relaxed);
+ }
+ 
++/// On this thread the title's viewport TLS is valid. Reuse the same validation as frame
++/// generation, even when FG is disabled. A fallback projection is never a QA camera.
++fn report_drive_qa_camera(dispatch: &Dispatched) {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    if !*ENABLED.get_or_init(|| larp_core::switch::on("LARP_DRIVE_TELEMETRY")) { return; }
++    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++    static RESET: AtomicBool = AtomicBool::new(false);
++    if dispatch.reset { RESET.store(true, Relaxed); }
++    let Ok(mut last) = LAST.try_lock() else { return };
++    let now = Instant::now();
++    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) { return; }
++    *last = Some(now);
++    let reset = RESET.swap(false, Relaxed);
++    drop(last);
++    let view = CAMERA_SOURCE.get().and_then(|read| read()).and_then(|camera| {
++        View::of_dispatch(&camera, dispatch.planes, dispatch.fov, dispatch.depth_inverted)
++    });
++    if let Some(view) = view {
++        let [x, y, z] = view.axes()[3];
++        tracing::info!(x, y, z, reset, "drive QA camera");
++    } else {
++        tracing::info!("drive QA camera unavailable");
++    }
++}
++
+ fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+     let index = pending.iter().position(|(key, _)| *key == list)?;
+     Some(pending.remove(index).1)
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index b2e423fad95408d04e5b22d9bf5b103ba8e10c05..217dc44f8e412331778bcc4397703c1c018ae917 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3286,6 +3286,7 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
+         let desc = adapter.GetDesc1().ok()?;
+         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+         let name = String::from_utf16_lossy(&desc.Description[..end]);
++        crate::overlay::dash::set_renderer(desc.AdapterLuid, name.trim());
+         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+         let budget = adapter
+@@ -14863,6 +14864,7 @@ impl Meter {
+         self.line_frames += 1;
+         self.plots.frame();
+         crate::overlay::perf::frame();
++        crate::overlay::dash::frame();
+         crate::cardzones::frame();
+         let elapsed = now.saturating_duration_since(self.since);
+         if elapsed < std::time::Duration::from_secs(1) {
+@@ -18481,7 +18483,7 @@ fn handle_presenter_window_proc(
+     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
+         return true;
+     }
+-    if alt_enter(hwnd, message, wparam, lparam) {
++    if alt_enter(hwnd, message, wparam, lparam) || crate::overlay::dash::window_key(message, wparam, lparam) {
+         return true;
+     }
+     dispatch_presenter_message(hwnd, message, wparam, lparam)
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 3ddd490..3ab6e9f 100644
+index 3ddd490a269f07210db71e6b820b7c36708e0b7a..478311b83208a3ed58cd2e3b2e134270b863f2b1 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
-@@ -20,6 +20,9 @@ pub mod framewaits;
+@@ -20,6 +20,10 @@ pub mod framewaits;
  #[cfg(feature = "aftermath")]
  mod aftermath;
  mod allocators;
 +mod arc_compute;
 +mod arc_layout;
 +mod arc_stream;
++mod dash_metrics;
  mod askwhy;
  mod texheap;
  mod barriers;
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 34a7edc..3ebea29 100644
+index 34a7edc74895c34501819bbd52b9bbf8ae42dee5..3ebea293ecb1ddf385dad2c81ff7e39b3034f365 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1074,14 +1074,14 @@ pub fn landed(into: Destination, ok: bool) {
@@ -1223,8 +1723,302 @@ index 34a7edc..3ebea29 100644
              let layout = shape.layout();
              let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
              let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index 98a15af76778d4fe275169199bad4b6db425b97f..560154b98558eeea607adaaf334509fb497f8f48 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -15,6 +15,7 @@
+ //! on the recording threads.
+ 
+ mod font;
++pub mod dash;
+ pub mod perf;
+ mod painted;
+ pub mod panels;
+@@ -150,9 +151,10 @@ enum Place {
+     Middle = 0,
+     Corner = 1,
+     Top = 2,
++    Dashboard = 3,
+ }
+ 
+-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
++const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Dashboard];
+ 
+ /// A place's panel: whether it shows, and the panel with its number (one
+ /// more at each show, over all places).
+@@ -173,7 +175,7 @@ enum Content {
+     Painted(Painter),
+ }
+ 
+-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
++static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
+ /// Whether any panel shows: the one thing the present reads while none does.
+ static SHOWN: AtomicBool = AtomicBool::new(false);
+ /// Held while a place's flag and [`SHOWN`] change together, so that one
+@@ -945,7 +947,7 @@ mod copy {
+         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+     }
+ 
+-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
++    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
+ 
+     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+         Some(match format {
+@@ -1006,7 +1008,7 @@ mod copy {
+                     (s > 0).then_some(())?;
+                     (raster(panel, Look::menu(s)), 0)
+                 }
+-                Place::Corner | Place::Top => {
++                Place::Corner | Place::Top | Place::Dashboard => {
+                     let look = Look::corner(corner_scale(height));
+                     let (w, h) = size(panel, &look);
+                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+@@ -1071,6 +1073,10 @@ mod copy {
+             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+             Place::Top => ((width - f.Width) / 2, inset),
++            Place::Dashboard => {
++                let (other_x, y) = super::panels::place((f.Width, f.Height), (width, height), inset);
++                ((width - f.Width).saturating_sub(other_x), y)
++            }
+         };
+         let from = D3D12_TEXTURE_COPY_LOCATION {
+             // SAFETY: a borrowed pointer the location never releases.
+diff --git a/crates/larp-gpu/src/overlay/dash.rs b/crates/larp-gpu/src/overlay/dash.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bde5b51e18431b76a445e06a66a15b9cdd54616
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/dash.rs
+@@ -0,0 +1,226 @@
++//! F2 toggles the GPU dashboard. Adapter identities come from the rendering device and
++//! the verified worker. Only completed texture transfers contribute to the totals.
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{LazyLock, Mutex};
++use std::time::{Duration, Instant};
++
++use windows::Win32::Foundation::LUID;
++
++use super::{Band, Panel, Place, Row, Span, Tone};
++use crate::dash_metrics::{self, AdapterMetrics};
++
++static ACTIVE: LazyLock<AtomicBool> = LazyLock::new(|| {
++    AtomicBool::new(std::env::var_os("LARP_GPU_DASH").is_some_and(|value| value == "1"))
++});
++
++struct Card {
++    id: (i32, u32),
++    name: String,
++}
++
++impl Card {
++    fn new(id: LUID, name: &str) -> Self {
++        Self {
++            id: (id.HighPart, id.LowPart),
++            name: name.to_owned(),
++        }
++    }
++}
++
++#[derive(Default)]
++struct Cards {
++    renderer: Option<Card>,
++    worker: Option<Card>,
++    fallback: bool,
++}
++
++static CARDS: LazyLock<Mutex<Cards>> = LazyLock::new(|| Mutex::new(Cards::default()));
++static JOBS: AtomicU64 = AtomicU64::new(0);
++static BYTES: AtomicU64 = AtomicU64::new(0);
++static LAST_US: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn set_renderer(id: LUID, name: &str) {
++    CARDS.lock().unwrap_or_else(|e| e.into_inner()).renderer = Some(Card::new(id, name));
++}
++
++pub(crate) fn set_worker(id: LUID, name: &str) {
++    let mut cards = CARDS.lock().unwrap_or_else(|e| e.into_inner());
++    cards.worker = Some(Card::new(id, name));
++    cards.fallback = false;
++}
++
++pub(crate) fn worker_failed() {
++    CARDS.lock().unwrap_or_else(|e| e.into_inner()).fallback = true;
++}
++
++pub(crate) fn completed(bytes: usize, elapsed: Duration) {
++    JOBS.fetch_add(1, Ordering::Relaxed);
++    BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
++    LAST_US.store(elapsed.as_micros() as u64, Ordering::Relaxed);
++}
++
++struct Window {
++    start: Instant,
++    previous: Instant,
++    count: u32,
++    longest: Duration,
++}
++
++impl Window {
++    fn new(now: Instant) -> Self {
++        Self {
++            start: now,
++            previous: now,
++            count: 0,
++            longest: Duration::ZERO,
++        }
++    }
++}
++
++static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
++
++/// Handle F2 key messages once per press in either game window.
++pub fn window_key(message: u32, wparam: usize, lparam: isize) -> bool {
++    if wparam != 0x71 || !matches!(message, 0x0100 | 0x0101) {
++        return false;
++    }
++    if message == 0x0100 && lparam & (1 << 30) == 0 {
++        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
++        let was_active = ACTIVE.fetch_xor(true, Ordering::AcqRel);
++        *window = None;
++        if was_active {
++            super::take_away(Place::Dashboard);
++        }
++        tracing::info!(shown = !was_active, "GPU dashboard toggled");
++    }
++    true
++}
++
++pub(crate) fn frame() {
++    if !ACTIVE.load(Ordering::Acquire) {
++        return;
++    }
++    let mut state = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
++    if !ACTIVE.load(Ordering::Relaxed) {
++        return;
++    }
++    let now = Instant::now();
++    let timing = if let Some(window) = state.as_mut() {
++        window.count += 1;
++        window.longest = window.longest.max(now.duration_since(window.previous));
++        window.previous = now;
++        let elapsed = now.duration_since(window.start);
++        if elapsed < Duration::from_secs(1) {
++            return;
++        }
++        Some((
++            f64::from(window.count) / elapsed.as_secs_f64(),
++            window.longest.as_secs_f64() * 1000.0,
++        ))
++    } else {
++        None
++    };
++    *state = Some(Window::new(now));
++    super::put(Place::Dashboard, panel(timing));
++}
++
++const COLUMNS: u16 = 35;
++
++fn span(column: u16, text: &str, tone: Tone) -> Span {
++    Span {
++        column,
++        text: text.to_owned(),
++        tone,
++    }
++}
++
++fn heading(label: &str, tone: Tone) -> Row {
++    Row {
++        band: Band::Title,
++        spans: vec![span(0, label, tone)],
++    }
++}
++
++fn line(label: &str, value: &str) -> Row {
++    let right = COLUMNS.saturating_sub(larp_core::i18n::display_width(value) as u16);
++    Row {
++        band: Band::Plain,
++        spans: vec![span(0, label, Tone::Dim), span(right, value, Tone::Value)],
++    }
++}
++
++fn card_rows(rows: &mut Vec<Row>, card: Option<&Card>, metrics: AdapterMetrics) {
++    if let Some(card) = card {
++        rows.push(Row {
++            band: Band::Plain,
++            spans: vec![span(0, &card.name, Tone::Text)],
++        });
++    }
++    let engine = metrics.engine_pct.map(|pct| format!("{pct:.1}%"));
++    let link = metrics
++        .pcie
++        .map(|link| format!("Gen{} x{}", link.generation, link.width));
++    rows.push(line(
++        "Game busiest engine",
++        engine.as_deref().unwrap_or("--"),
++    ));
++    rows.push(line("PCIe endpoint", link.as_deref().unwrap_or("--")));
++}
++
++fn panel(timing: Option<(f64, f64)>) -> Panel {
++    let cards = CARDS.lock().unwrap_or_else(|e| e.into_inner());
++    let metrics = dash_metrics::snapshot(
++        cards.renderer.as_ref().map(|c| c.id),
++        cards.worker.as_ref().map(|c| c.id),
++    );
++    let mut rows = vec![heading("GPU dashboard   F2", Tone::Heading)];
++    let timing = timing.map(|(fps, ms)| format!("{fps:.1} / {ms:.1} ms"));
++    rows.push(line("App FPS / max gap", timing.as_deref().unwrap_or("--")));
++    rows.push(heading("Render GPU", Tone::Heading));
++    card_rows(&mut rows, cards.renderer.as_ref(), metrics.render);
++    rows.push(heading("Texture worker", Tone::Heading));
++    let status = if !crate::arc_stream::enabled() {
++        "Off"
++    } else if cards.fallback {
++        "CPU fallback"
++    } else if cards.worker.is_some() {
++        "Verified"
++    } else {
++        "Awaiting texture"
++    };
++    rows.push(line("Status", status));
++    card_rows(&mut rows, cards.worker.as_ref(), metrics.worker);
++    let jobs = JOBS.load(Ordering::Relaxed);
++    rows.push(line(
++        "Completed / packed",
++        &format!("{jobs} / {}", crate::arc_stream::packed_completed()),
++    ));
++    let mib = BYTES.load(Ordering::Relaxed) as f64 / 1_048_576.0;
++    rows.push(line("Texture data", &format!("{mib:.1} MiB")));
++    let last =
++        (jobs > 0).then(|| format!("{:.2} ms", LAST_US.load(Ordering::Relaxed) as f64 / 1000.0));
++    rows.push(line("Last transfer", last.as_deref().unwrap_or("--")));
++    Panel {
++        columns: COLUMNS,
++        rows,
++    }
++    .fit(COLUMNS)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn f2_toggles_once_per_press_and_leaves_f9_to_the_perf_panel() {
++        let initial = ACTIVE.load(Ordering::Acquire);
++        assert!(!window_key(0x0100, 0x78, 0)); // F9
++        assert!(!window_key(0x0104, 0x71, 0)); // Alt+F2
++        assert!(window_key(0x0100, 0x71, 0));
++        assert!(window_key(0x0100, 0x71, 1 << 30)); // repeat
++        assert!(window_key(0x0101, 0x71, 0)); // release
++        assert_eq!(ACTIVE.load(Ordering::Acquire), !initial);
++        assert!(window_key(0x0100, 0x71, 0));
++        assert_eq!(ACTIVE.load(Ordering::Acquire), initial);
++    }
++}
 diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
-index c549e01..b99b4ca 100644
+index c549e01ee67d4b935f4589d6f343b6f86cc3cfad..b99b4ca33e6bf77321cade42c24625253324bde4 100644
 --- a/crates/larp-gpu/src/pipeline/manifest.rs
 +++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -159,7 +159,9 @@ pub(crate) fn load() {
@@ -1239,7 +2033,7 @@ index c549e01..b99b4ca 100644
          Ok(bytes) => match decode(&bytes, &identity) {
              Some(entries) => (entries, "this build's"),
 diff --git a/crates/larp-gpu/src/texture.rs b/crates/larp-gpu/src/texture.rs
-index acf9f95..b629a8f 100644
+index acf9f955d125051ea6d8c55e1c768ddf03d73c0f..b629a8fa00c510086ecc03854e9fe028e88a4f0e 100644
 --- a/crates/larp-gpu/src/texture.rs
 +++ b/crates/larp-gpu/src/texture.rs
 @@ -405,6 +405,12 @@ pub(crate) struct Part {
@@ -1265,3 +2059,78 @@ index acf9f95..b629a8f 100644
          if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
              once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
              return false;
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 1d222b25575b4368ec322905a8f2117955c9d07d..7dadecb3fcc6f47a1425160e8d5248143bbe419b 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -1154,6 +1154,7 @@ extern "system" fn current_reading(
+     device: *const Device,
+     out: Out,
+ ) -> HRESULT {
++    crate::vehicle::report_drive_qa_seat();
+     let hub = hub(this);
+     stats::call(stats::Call::Current, hub.index(device));
+     let mut state = hub.state();
+diff --git a/crates/larp-hle/src/modules/lifecycle.rs b/crates/larp-hle/src/modules/lifecycle.rs
+index 169a7301db98836f97ef69d214f732e662c46a52..2a94a150b6b0b8bb42c4f11818246ebe4e99ebf2 100644
+--- a/crates/larp-hle/src/modules/lifecycle.rs
++++ b/crates/larp-hle/src/modules/lifecycle.rs
+@@ -339,7 +339,7 @@ extern "system" fn window_proc(
+     if message == wm::WM_SETFOCUS {
+         detach_ime(hwnd);
+     }
+-    if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
++    if larp_gpu::alt_enter(hwnd, message, wparam, lparam) || larp_gpu::overlay::dash::window_key(message, wparam, lparam) {
+         return 0;
+     }
+     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index 6eef4258118874382cf00c008a6109d060f11b11..65d8d91357c3579d69895bf1bbc5cbe64eb02e5f 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -93,6 +93,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
+ static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
+ static AC_HOOKED: AtomicBool = AtomicBool::new(false);
+ static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
++static DRIVE_QA: AtomicBool = AtomicBool::new(false);
+ static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+ static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
+ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+@@ -201,7 +202,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
+     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
+     let weapon_read = mouse::weapon_read_wanted();
+     let flight_keys = mouse::flight_keys_wanted();
+-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
++    let drive_qa = larp_core::switch::on("LARP_DRIVE_TELEMETRY");
++    if !driving && !hook_auto_center && !weapon_read && !flight_keys && !drive_qa {
+         return;
+     }
+     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+@@ -211,6 +213,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
+         return;
+     }
+     BASE.store(base, Ordering::Release);
++    DRIVE_QA.store(drive_qa, Ordering::Release);
+     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
+     if driving {
+         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
+@@ -393,6 +396,19 @@ pub fn seat() -> Seat {
+     seat
+ }
+ 
++/// Sample from the title's GameInput read path, including controller-only sessions.
++/// The existing seat reader is installed only for the verified game build.
++pub(crate) fn report_drive_qa_seat() {
++    if !DRIVE_QA.load(Ordering::Acquire) { return; }
++    static NEXT_US: AtomicU64 = AtomicU64::new(0);
++    let now = now_us();
++    if NEXT_US.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
++        (now >= next).then_some(now + 1_000_000)
++    }).is_ok() {
++        tracing::info!(seat = ?seat(), "drive QA seat");
++    }
++}
++
+ unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
+     if !ptr_ok(dir) {
+         return false;

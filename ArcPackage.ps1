@@ -15,14 +15,15 @@ $LarpEditions = @{
         Payload = 'payload\amd\larp.exe'
     }
 }
-$ArcOwner = 'larp-secondary-offload/windows-1.3.0/v2'
-$ArcMarker = '.larp-secondary-install.json'
-$ArcEntryName = 'series-x-secondary.cmd'
-$ArcEntryText = "@echo off`r`n`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"%~dp0bin-secondary\launch.ps1`" %*`r`nexit /b %errorlevel%`r`n"
+$ArcOwner = 'larp-joe-dash/windows-1.3.0/v1'
+$ArcMarker = '.larp-joe-dash-install.json'
+$ArcBinName = 'bin-joe-dash'
+$ArcEntryName = 'series-x-joe-dash.cmd'
+$ArcEntryText = "@echo off`r`n`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"%~dp0$ArcBinName\launch.ps1`" %*`r`nexit /b %errorlevel%`r`n"
 
 function Get-ArcRoot([string]$Path) {
     if (!$Path) {
-        foreach ($name in 'CNF-Larp-Community','LarpCity-Secondary','LarpCity-Arc') {
+        foreach ($name in 'CNF-Larp-Community','LarpCity-JoeDash','LarpCity-Secondary','LarpCity-Arc') {
             $candidate = Join-Path $env:LOCALAPPDATA $name
             if ([IO.File]::Exists((Join-Path $candidate 'bin\larp.exe')) -and [IO.File]::Exists((Join-Path $candidate 'bin\launch.ps1'))) {
                 $Path = $candidate
@@ -105,7 +106,7 @@ function Enter-ArcLock([string]$Root) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $id = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToUpperInvariant()))).Replace('-','') }
     finally { $sha.Dispose() }
-    $mutex = [Threading.Mutex]::new($false, "Local\LarpSecondaryPackage-$id")
+    $mutex = [Threading.Mutex]::new($false, "Local\LarpJoeDashPackage-$id")
     try {
         if (!$mutex.WaitOne(0)) { throw 'Another secondary GPU install or uninstall is in progress.' }
     } catch [Threading.AbandonedMutexException] {
