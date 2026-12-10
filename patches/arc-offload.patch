@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
-index a5fa043fca0bbe4d6749904313ee5ff6e091977b..b83d1011b03889d66a54df6ef95ae15d86238249 100644
+index a5fa043..b83d101 100644
 --- a/crates/larp-gpu/Cargo.toml
 +++ b/crates/larp-gpu/Cargo.toml
 @@ -22,6 +22,7 @@ windows = { workspace = true, features = [
@@ -12,17 +12,21 @@ index a5fa043fca0bbe4d6749904313ee5ff6e091977b..b83d1011b03889d66a54df6ef95ae15d
      "Win32_Graphics_Dxgi_Common",
 diff --git a/crates/larp-gpu/src/arc_compute.rs b/crates/larp-gpu/src/arc_compute.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b21fda41f
+index 0000000..fcc6d4c
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_compute.rs
-@@ -0,0 +1,412 @@
-+//! A separate D3D11 compute device for tile conversions on an Intel Arc A380.
+@@ -0,0 +1,625 @@
++//! Verified D3D11 tile conversion on a physical GPU separate from the renderer.
 +
++use std::cmp::Reverse;
 +use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-+use std::sync::{Mutex, OnceLock};
++use std::sync::Mutex;
 +use std::time::{Duration, Instant};
 +
-+use windows::Win32::Foundation::{E_POINTER, HANDLE, HMODULE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT};
++use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
++use windows::Win32::Foundation::{
++    E_FAIL, E_POINTER, HANDLE, HMODULE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
++};
 +use windows::Win32::Graphics::{
 +    Direct3D::{
 +        D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D11_SRV_DIMENSION_BUFFEREX,
@@ -30,9 +34,9 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +    },
 +    Direct3D11::*,
 +    Dxgi::{
-+        Common::DXGI_FORMAT_R32_TYPELESS, CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-+        DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter,
-+        IDXGIDevice2, IDXGIFactory1,
++        Common::DXGI_FORMAT_R32_TYPELESS, CreateDXGIFactory1, DXGI_ADAPTER_DESC1,
++        DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
++        DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter, IDXGIDevice2, IDXGIFactory1,
 +    },
 +};
 +use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -43,23 +47,53 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +const MAX_BUFFER: usize = 64 * 1024 * 1024;
 +const READBACK_TIMEOUT_MS: u32 = 100;
 +const FIRST_READBACK_TIMEOUT_MS: u32 = 500;
++const SLOW_TRANSFER: Duration = Duration::from_nanos(16_666_667);
++const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(10);
++const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 +
-+enum State {
-+    New,
-+    Ready(Worker),
-+    Disabled,
++struct State {
++    worker: Option<Worker>,
++    unavailable_for: Option<LUID>,
++    // Keep the event valid if DXGI still has a signal queued on a rejected device.
++    // A rejected adapter is never tried again during this process.
++    rejected: Vec<(LUID, Option<OwnedHandle>)>,
 +}
 +
 +struct Worker {
 +    adapter: LUID,
++    name: String,
 +    device: ID3D11Device,
 +    context: ID3D11DeviceContext,
 +    dxgi: IDXGIDevice2,
-+    copied: &'static OwnedHandle,
++    copied: OwnedHandle,
 +    shader: ID3D11ComputeShader,
 +    constants: ID3D11Buffer,
 +    buffers: Option<Buffers>,
 +    reported: bool,
++    last_slow: Option<Instant>,
++    window: Option<TransferWindow>,
++}
++
++struct TransferWindow {
++    started: Instant,
++    jobs: u64,
++    bytes: u64,
++    worker_time: Duration,
++}
++
++// DedicatedVideoMemory is a ranking hint. Integrated adapters remain eligible
++// when their device, shader and round-trip parity checks succeed.
++fn candidate_rank(desc: &DXGI_ADAPTER_DESC1, primary: LUID) -> Option<(bool, usize)> {
++    if desc.AdapterLuid == primary
++        || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
++        || !matches!(desc.VendorId, 0x8086 | 0x1002 | 0x10de)
++    {
++        return None;
++    }
++    Some((
++        (desc.VendorId, desc.DeviceId) == (0x8086, 0x56a5),
++        desc.DedicatedVideoMemory,
++    ))
 +}
 +
 +struct Buffers {
@@ -156,26 +190,56 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +}
 +
 +impl Worker {
-+    fn create(primary: LUID) -> Result<Self> {
++    fn create(primary: LUID, rejected: &mut Vec<(LUID, Option<OwnedHandle>)>) -> Result<Self> {
 +        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
-+        let (adapter, desc) = (0..32)
-+            .find_map(|index| {
-+                let adapter = unsafe { factory.EnumAdapters1(index) }.ok()?;
++        let mut candidates: Vec<_> = (0..32)
++            .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
++            .filter_map(|adapter| {
 +                let desc = unsafe { adapter.GetDesc1() }.ok()?;
-+                (desc.VendorId == 0x8086
-+                    && desc.DeviceId == 0x56a5
-+                    && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-+                    && desc.AdapterLuid != primary)
-+                    .then_some((adapter, desc))
++                let rank = candidate_rank(&desc, primary)?;
++                (!rejected.iter().any(|item| item.0 == desc.AdapterLuid))
++                    .then_some((rank, adapter, desc))
 +            })
-+            .ok_or(DXGI_ERROR_NOT_FOUND)?;
++            .collect();
++        candidates.sort_by_key(|(rank, _, _)| Reverse(*rank));
++        for (_, adapter, desc) in candidates {
++            let end = desc
++                .Description
++                .iter()
++                .position(|&ch| ch == 0)
++                .unwrap_or(desc.Description.len());
++            let name = String::from_utf16_lossy(&desc.Description[..end]);
++            let luid = desc.AdapterLuid;
++            let init = adapter
++                .cast()
++                .and_then(|adapter| Self::on_adapter(adapter, luid, name.clone()));
++            match init {
++                Ok(mut worker) => match worker.self_check() {
++                    Ok(()) => {
++                        tracing::info!(adapter = %name, luid_high = luid.HighPart, luid_low = luid.LowPart,
++                            "detiling: secondary GPU self-check passed");
++                        return Ok(worker);
++                    }
++                    Err(error) => {
++                        tracing::warn!(adapter = %name, %error, "detiling: secondary GPU self-check failed");
++                        rejected.push((luid, Some(worker.copied)));
++                    }
++                },
++                Err(error) => {
++                    tracing::warn!(adapter = %name, %error, "detiling: secondary GPU device unavailable");
++                    rejected.push((luid, None));
++                }
++            }
++        }
++        Err(DXGI_ERROR_NOT_FOUND.into())
++    }
 +
++    fn on_adapter(adapter: IDXGIAdapter, luid: LUID, name: String) -> Result<Self> {
 +        let mut device = None;
 +        let mut context = None;
 +        let mut code = None;
 +        let mut shader = None;
 +        let source = include_str!("arc_detile.hlsl");
-+        let adapter: IDXGIAdapter = adapter.cast()?;
 +        let device = unsafe {
 +            D3D11CreateDevice(
 +                &adapter,
@@ -217,27 +281,12 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +                ..Default::default()
 +            },
 +        )?;
-+        let name_len = desc
-+            .Description
-+            .iter()
-+            .position(|ch| *ch == 0)
-+            .unwrap_or(desc.Description.len());
-+        // Only one submission can own the worker. Its auto-reset event stays
-+        // valid even if a timeout disables the worker before DXGI signals it.
-+        static COPIED: OnceLock<Result<OwnedHandle>> = OnceLock::new();
-+        let copied = COPIED
-+            .get_or_init(|| unsafe {
-+                let event = CreateEventW(None, false, false, None)?;
-+                Ok(OwnedHandle::from_raw_handle(event.0))
-+            })
-+            .as_ref()
-+            .map_err(Clone::clone)?;
 +        let dxgi = device.cast()?;
-+        tracing::info!(adapter = %String::from_utf16_lossy(&desc.Description[..name_len]),
-+            luid_high = desc.AdapterLuid.HighPart, luid_low = desc.AdapterLuid.LowPart,
-+            "detiling: created secondary D3D11 compute device");
++        let copied =
++            unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0) };
 +        Ok(Self {
-+            adapter: desc.AdapterLuid,
++            adapter: luid,
++            name,
 +            device,
 +            context: context.ok_or(E_POINTER)?,
 +            dxgi,
@@ -246,7 +295,61 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +            constants,
 +            buffers: None,
 +            reported: false,
++            last_slow: None,
++            window: None,
 +        })
++    }
++
++    fn self_check(&mut self) -> Result<()> {
++        // Odd dimensions and padded rows exercise partial thread groups, all
++        // Load/Store widths, swizzled addresses and the host's row-copy path.
++        for (block, element_bytes, swizzle) in [
++            (1, 4, Swizzle::SW_4KB_S),
++            (4, 8, Swizzle::SW_256B_S),
++            (4, 16, Swizzle::SW_4KB_D),
++        ] {
++            let layout = Layout::new(&Desc {
++                dimension: Dimension::Tex2d,
++                width: 113,
++                height: 77,
++                depth: 1,
++                mips: 1,
++                element_bytes,
++                block,
++                samples: 1,
++                swizzle,
++            })
++            .map_err(|_| E_FAIL)?;
++            let mut seed = 0xc583_3c99_u32;
++            let source: Vec<u8> = (0..layout.size)
++                .map(|_| {
++                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                    (seed >> 24) as u8
++                })
++                .collect();
++            let plan = Plan::new(&layout, 0, 0, source.len()).ok_or(E_FAIL)?;
++            let pitch = plan.row_bytes + 32;
++            let size = pitch * plan.rows;
++            let mut expected = vec![0xa9; size];
++            let mut got = expected.clone();
++            layout
++                .detile(&source, 0, 0, &mut expected, pitch, size)
++                .map_err(|_| E_FAIL)?;
++            self.dispatch(
++                &plan,
++                &source[plan.source.clone()],
++                &mut got,
++                pitch,
++                plan.row_bytes * plan.rows,
++            )?;
++            if got != expected {
++                return Err(Error::new(
++                    E_FAIL,
++                    "detile output differs from the CPU reference",
++                ));
++            }
++        }
++        Ok(())
 +    }
 +
 +    fn dispatch(
@@ -356,14 +459,6 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +            }
 +            ctx.Unmap(&buffers.readback, 0);
 +        }
-+        if !self.reported {
-+            self.reported = true;
-+            tracing::info!(
-+                input_bytes = src.len(),
-+                output_bytes = output_size,
-+                "detiling: first Arc GPU readback completed"
-+            );
-+        }
 +        Ok(())
 +    }
 +}
@@ -402,43 +497,161 @@ index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b
 +    let Some(dst) = linear.get_mut(..required) else {
 +        return false;
 +    };
-+    static STATE: Mutex<State> = Mutex::new(State::New);
++    static STATE: Mutex<State> = Mutex::new(State {
++        worker: None,
++        unavailable_for: None,
++        rejected: Vec::new(),
++    });
 +    let Ok(mut state) = STATE.try_lock() else {
 +        return false;
 +    };
-+    if matches!(*state, State::New) {
-+        *state = match Worker::create(primary) {
-+            Ok(worker) => State::Ready(worker),
++    if state.unavailable_for == Some(primary) {
++        return false;
++    }
++    if state
++        .worker
++        .as_ref()
++        .is_none_or(|worker| worker.adapter == primary)
++    {
++        state.worker = match Worker::create(primary, &mut state.rejected) {
++            Ok(worker) => {
++                state.unavailable_for = None;
++                Some(worker)
++            }
 +            Err(error) => {
-+                tracing::warn!(%error, "detiling: Arc initialization unavailable, using CPU");
-+                State::Disabled
++                state.unavailable_for = Some(primary);
++                tracing::warn!(%error, "detiling: no verified secondary GPU available, using CPU");
++                None
 +            }
 +        };
 +    }
-+    let State::Ready(worker) = &mut *state else {
++    let Some(worker) = state.worker.as_mut() else {
 +        return false;
 +    };
-+    if worker.adapter == primary {
++    let start = Instant::now();
++    if let Err(error) = worker.dispatch(plan, src, dst, pitch, output_size) {
++        tracing::warn!(adapter = %worker.name, %error, "detiling: secondary GPU transfer failed, using CPU");
++        let failed = state.worker.take().unwrap();
++        state.rejected.push((failed.adapter, Some(failed.copied)));
 +        return false;
 +    }
-+    if let Err(error) = worker.dispatch(plan, src, dst, pitch, output_size) {
-+        tracing::warn!(%error, "detiling: Arc transfer failed, using CPU");
-+        *state = State::Disabled;
-+        return false;
++    let now = Instant::now();
++    let elapsed = now.duration_since(start);
++    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
++    let slow = elapsed >= SLOW_TRANSFER
++        && worker
++            .last_slow
++            .is_none_or(|last| now.duration_since(last) >= SLOW_LOG_INTERVAL);
++    if !worker.reported {
++        worker.reported = true;
++        tracing::info!(adapter = %worker.name, luid_high = worker.adapter.HighPart, luid_low = worker.adapter.LowPart,
++            input_bytes = src.len(), output_bytes = output_size, elapsed_ms,
++            "detiling: secondary GPU readback completed");
++    } else if slow {
++        tracing::info!(adapter = %worker.name, input_bytes = src.len(), output_bytes = output_size, elapsed_ms,
++            "detiling: slow secondary GPU transfer");
++    }
++    if slow {
++        worker.last_slow = Some(now);
++    }
++    let window = worker.window.get_or_insert(TransferWindow {
++        started: start,
++        jobs: 0,
++        bytes: 0,
++        worker_time: Duration::ZERO,
++    });
++    window.jobs += 1;
++    window.bytes += output_size as u64;
++    window.worker_time += elapsed;
++    let window_length = now.duration_since(window.started);
++    if window_length >= REPORT_INTERVAL {
++        tracing::info!(adapter = %worker.name, completed_jobs = window.jobs,
++            compact_mib = window.bytes as f64 / 1_048_576.0,
++            worker_ms = window.worker_time.as_secs_f64() * 1000.0,
++            window_seconds = window_length.as_secs_f64(),
++            "detiling: secondary GPU transfer summary");
++        worker.window = None;
 +    }
 +    true
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn adapter_rank_excludes_renderer_software_and_unknown_vendors() {
++        let primary = LUID {
++            LowPart: 7,
++            HighPart: 1,
++        };
++        let secondary = LUID {
++            LowPart: 7,
++            HighPart: 2,
++        };
++        let desc = DXGI_ADAPTER_DESC1 {
++            AdapterLuid: secondary,
++            VendorId: 0x10de,
++            ..Default::default()
++        };
++        assert!(candidate_rank(&desc, primary).is_some());
++        assert!(candidate_rank(&desc, secondary).is_none());
++        assert!(
++            candidate_rank(
++                &DXGI_ADAPTER_DESC1 {
++                    Flags: DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
++                    ..desc
++                },
++                primary
++            )
++            .is_none()
++        );
++        assert!(
++            candidate_rank(
++                &DXGI_ADAPTER_DESC1 {
++                    VendorId: 0xffff,
++                    ..desc
++                },
++                primary
++            )
++            .is_none()
++        );
++    }
++
++    #[test]
++    fn proven_a380_then_dedicated_memory_then_integrated() {
++        let primary = LUID {
++            LowPart: 17,
++            HighPart: 0,
++        };
++        let rank = |vendor, device, mib| {
++            candidate_rank(
++                &DXGI_ADAPTER_DESC1 {
++                    VendorId: vendor,
++                    DeviceId: device,
++                    DedicatedVideoMemory: mib * 1_048_576_usize,
++                    ..Default::default()
++                },
++                primary,
++            )
++            .unwrap()
++        };
++        assert!(rank(0x8086, 0x56a5, 6144) > rank(0x10de, 1, 8192));
++        assert!(rank(0x10de, 1, 8192) > rank(0x1002, 2, 4096));
++        assert!(rank(0x1002, 2, 4096) > rank(0x8086, 3, 0));
++    }
++}
 diff --git a/crates/larp-gpu/src/arc_detile.hlsl b/crates/larp-gpu/src/arc_detile.hlsl
 new file mode 100644
-index 0000000000000000000000000000000000000000..5c3ceba877a1ac69e48f385e62e4dfec28ffb8b6
+index 0000000..aa68057
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_detile.hlsl
-@@ -0,0 +1,40 @@
-+// Reorder BC blocks into compact rows; the GPU never decompresses their colors.
+@@ -0,0 +1,42 @@
++// Reorder texels or compressed blocks into compact rows, keeping their bits intact.
 +cbuffer LayoutConstants : register(b0) {
 +    uint width;
 +    uint height;
-+    uint blockBytes;
++    uint elementBytes;
 +    uint tilesPerRow;
 +    uint tileWidthShift;
 +    uint tileHeightShift;
@@ -464,22 +677,24 @@ index 0000000000000000000000000000000000000000..5c3ceba877a1ac69e48f385e62e4dfec
 +        return;
 +
 +    uint tile = (id.y >> tileHeightShift) * tilesPerRow + (id.x >> tileWidthShift);
-+    uint tileBase = (tile << (tileWidthShift + tileHeightShift)) * blockBytes;
++    uint tileBase = (tile << (tileWidthShift + tileHeightShift)) * elementBytes;
 +    uint inX = id.x & ((1u << tileWidthShift) - 1u);
 +    uint inY = id.y & ((1u << tileHeightShift) - 1u);
 +    uint source = tileBase + spread(inX, xShifts) + spread(inY, yShifts);
-+    uint target = (id.y * width + id.x) * blockBytes;
-+    if (blockBytes == 8)
++    uint target = (id.y * width + id.x) * elementBytes;
++    if (elementBytes == 4)
++        linearRows.Store(target, tiled.Load(source));
++    else if (elementBytes == 8)
 +        linearRows.Store2(target, tiled.Load2(source));
 +    else
 +        linearRows.Store4(target, tiled.Load4(source));
 +}
 diff --git a/crates/larp-gpu/src/arc_layout.rs b/crates/larp-gpu/src/arc_layout.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d7f8f03b2
+index 0000000..933c881
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_layout.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,226 @@
 +//! One independent streamed mip for the secondary adapter. Derive the console's
 +//! intra-tile swizzle from the host layout's address calculation, so the shader
 +//! needs neither a copy of the addrlib tables nor per-element CPU work.
@@ -502,8 +717,7 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +        let m = layout.mips.get(mip as usize)?;
 +        let [tile_width, tile_height, tile_depth] = layout.block;
 +        if d.dimension != Dimension::Tex2d
-+            || d.block != 4
-+            || !matches!(d.element_bytes, 8 | 16)
++            || !matches!((d.block, d.element_bytes), (4, 8 | 16) | (1, 4 | 8 | 16))
 +            || d.samples != 1
 +            || !matches!(
 +                d.swizzle,
@@ -598,7 +812,7 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +    }
 +
 +    // Byte-level emulator of the compute invocation. Compare the complete
-+    // compact rows (including partial edge tiles) against the original detiler.
++    // padded rows (including partial edge tiles) against the original detiler.
 +    fn unfold(mut coordinate: u32, mut shifts: u32) -> usize {
 +        let mut result = 0;
 +        while coordinate != 0 {
@@ -619,9 +833,10 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +            Swizzle::SW_64KB_S,
 +            Swizzle::SW_64KB_D,
 +        ] {
-+            for element_bytes in [8, 16] {
++            for (block, element_bytes) in [(4, 8), (4, 16), (1, 4), (1, 8), (1, 16)] {
 +                let layout = Layout::new(&Desc {
 +                    swizzle,
++                    block,
 +                    element_bytes,
 +                    ..desc()
 +                })
@@ -639,10 +854,12 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +                        let [width, height, stride, tiles, sx, sy, ax, ay] = p.constants;
 +                        let region = &source[p.source.clone()];
 +                        assert_eq!(p.groups, [width.div_ceil(8), height.div_ceil(8)]);
-+                        let size = p.rows * p.row_bytes;
-+                        let mut expected = vec![0; size];
++                        let pitch = p.row_bytes + 28;
++                        let size = p.rows * pitch;
++                        let mut expected = vec![0xa9; size];
++                        let mut actual = expected.clone();
 +                        layout
-+                            .detile(&source, mip, slice, &mut expected, p.row_bytes, size)
++                            .detile(&source, mip, slice, &mut expected, pitch, size)
 +                            .unwrap();
 +                        for y in 0..height {
 +                            for x in 0..width {
@@ -650,13 +867,15 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +                                let at = ((tile << (sx + sy)) * stride) as usize
 +                                    + unfold(x & ((1 << sx) - 1), ax)
 +                                    + unfold(y & ((1 << sy) - 1), ay);
-+                                let out = (y * width + x) as usize * stride as usize;
-+                                assert_eq!(
-+                                    &region[at..at + stride as usize],
-+                                    &expected[out..out + stride as usize]
-+                                );
++                                let n = stride as usize;
++                                let out = y as usize * pitch + x as usize * n;
++                                actual[out..out + n].copy_from_slice(&region[at..at + n]);
 +                            }
 +                        }
++                        assert!(
++                            actual == expected,
++                            "{swizzle:?}, block {block}, {element_bytes} B, mip {mip}, slice {slice}"
++                        );
 +                        assert!(Plan::new(&layout, mip, slice, p.source.end - 1).is_none());
 +                    }
 +                }
@@ -677,7 +896,16 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +                swizzle: Swizzle::LINEAR,
 +                ..desc()
 +            },
-+            Desc { block: 1, ..desc() },
++            Desc {
++                block: 1,
++                element_bytes: 2,
++                ..desc()
++            },
++            Desc {
++                block: 4,
++                element_bytes: 4,
++                ..desc()
++            },
 +            Desc {
 +                samples: 2,
 +                mips: 1,
@@ -695,10 +923,10 @@ index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d
 +}
 diff --git a/crates/larp-gpu/src/arc_stream.rs b/crates/larp-gpu/src/arc_stream.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c46c212615
+index 0000000..21eafba
 --- /dev/null
 +++ b/crates/larp-gpu/src/arc_stream.rs
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,204 @@
 +//! Opt-in secondary-adapter work for streamed texture uploads.
 +
 +use std::sync::LazyLock;
@@ -708,22 +936,40 @@ index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c4
 +use crate::arc_layout::Plan;
 +use crate::texture::Part;
 +
-+const MIN_BYTES: usize = 256 * 1024;
 +const MAX_BYTES: usize = 4 * 1024 * 1024;
-+static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-+    let enabled = std::env::var_os("LARP_ARC_DETILE").is_some_and(|value| value == "1");
-+    if enabled {
-+        tracing::info!("Arc texture offload requested for streamed BC mips");
++struct Coverage {
++    min_bytes: usize,
++    more_textures: bool,
++}
++static COVERAGE: LazyLock<Option<Coverage>> = LazyLock::new(|| {
++    let flag =
++        std::env::var_os("LARP_SECONDARY_DETILE").or_else(|| std::env::var_os("LARP_ARC_DETILE"));
++    if !flag.is_some_and(|value| value == "1") {
++        return None;
 +    }
-+    enabled
++    let more_textures =
++        std::env::var_os("LARP_SECONDARY_MORE_TEXTURES").is_some_and(|value| value == "1");
++    let min_bytes = if more_textures { 64 * 1024 } else { 256 * 1024 };
++    tracing::info!(
++        more_textures,
++        min_bytes,
++        "secondary GPU texture offload requested"
++    );
++    Some(Coverage {
++        min_bytes,
++        more_textures,
++    })
 +});
 +
 +pub(crate) fn enabled() -> bool {
-+    *ENABLED
++    COVERAGE.is_some()
 +}
 +
 +pub(crate) fn detile(layout: &Layout, tiled: &[u8], part: &Part, linear: &mut [u8]) -> bool {
-+    if !enabled() || linear.len() < MIN_BYTES {
++    let Some(mode) = COVERAGE.as_ref() else {
++        return false;
++    };
++    if linear.len() < mode.min_bytes || (layout.desc.block != 4 && !mode.more_textures) {
 +        return false;
 +    }
 +    let Some(plan) = Plan::new(layout, part.mip, part.slice, tiled.len()) else {
@@ -731,7 +977,7 @@ index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c4
 +    };
 +    let pitch = part.footprint.Footprint.RowPitch as usize;
 +    let bytes = plan.row_bytes.saturating_mul(plan.rows);
-+    if !(MIN_BYTES..=MAX_BYTES).contains(&bytes)
++    if !(mode.min_bytes..=MAX_BYTES).contains(&bytes)
 +        || plan.source.len() > MAX_BYTES
 +        || plan.rows != part.rows as usize
 +        || plan.row_bytes > pitch
@@ -750,28 +996,77 @@ index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c4
 +mod tests {
 +    use super::*;
 +    use larp_formats::texture::{Desc, Dimension, Swizzle};
++    use windows::Win32::Foundation::LUID;
 +    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 +    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
-+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
++    use windows::Win32::Graphics::Dxgi::{
++        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
++        DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
++        IDXGIFactory6,
++    };
 +
 +    #[test]
-+    #[ignore = "requires a hardware NVIDIA render adapter and a distinct Intel Arc A380"]
-+    fn real_arc_matches_cpu_on_nvidia_host() {
++    #[ignore = "requires two distinct local D3D12 hardware adapters with D3D11 compute"]
++    fn real_secondary_matches_cpu_on_each_render_adapter() {
 +        larp_core::logging::init();
-+        // SAFETY: enumerate installed adapters and create an owned D3D12 device.
-+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
-+        let (adapter, desc) = (0..)
-+            .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
-+            .filter_map(|a| Some((a.clone(), unsafe { a.GetDesc1() }.ok()?)))
-+            .find(|(_, d)| d.VendorId == 0x10de)
-+            .expect("NVIDIA adapter required");
-+        let mut device: Option<ID3D12Device> = None;
-+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
-+        let primary = unsafe { device.as_ref().unwrap().GetAdapterLuid() };
-+        assert_eq!(primary, desc.AdapterLuid);
-+        let name = String::from_utf16_lossy(&desc.Description);
-+        eprintln!("Render device: {}", name.trim_end_matches('\0'));
++        // Use the same DXGI high-performance order as the game. Reverse the render role
++        // for the second pass to exercise worker reselection on two physical adapters.
++        let factory: IDXGIFactory6 =
++            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
++        let mut tested = Vec::new();
++        for index in 0..32 {
++            let Ok(adapter) = (unsafe {
++                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
++                    index,
++                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
++                )
++            }) else {
++                break;
++            };
++            let desc = unsafe { adapter.GetDesc1() }.unwrap();
++            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
++                || tested.contains(&desc.AdapterLuid)
++            {
++                continue;
++            }
++            let mut render: Option<ID3D12Device> = None;
++            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut render) }.is_err()
++            {
++                continue;
++            }
++            let render = render.unwrap();
++            let primary = unsafe { render.GetAdapterLuid() };
++            assert_eq!(primary, desc.AdapterLuid);
++            let name = String::from_utf16_lossy(&desc.Description);
++            let name = name.trim_end_matches('\0');
++            eprintln!(
++                "Render device: {name}, LUID {}:{}",
++                primary.HighPart, primary.LowPart
++            );
++            let compressed = compare_dispatches_to_cpu(primary, 4, 1021, 691, &[8, 16]);
++            let uncompressed = compare_dispatches_to_cpu(primary, 1, 255, 171, &[4, 8, 16]);
++            eprintln!(
++                "{compressed} block-compressed and {uncompressed} uncompressed secondary dispatches matched CPU bytes including row padding, with {name} as the render adapter."
++            );
++            tested.push(primary);
++            if tested.len() == 2 {
++                break;
++            }
++        }
++        assert_eq!(
++            tested.len(),
++            2,
++            "two distinct hardware render adapters are required"
++        );
++    }
 +
++    fn compare_dispatches_to_cpu(
++        primary: LUID,
++        block: u32,
++        width: u32,
++        height: u32,
++        element_sizes: &[u32],
++    ) -> usize {
 +        let mut cases = 0;
 +        for swizzle in [
 +            Swizzle::SW_256B_S,
@@ -781,15 +1076,15 @@ index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c4
 +            Swizzle::SW_64KB_S,
 +            Swizzle::SW_64KB_D,
 +        ] {
-+            for element_bytes in [8, 16] {
++            for &element_bytes in element_sizes {
 +                let layout = Layout::new(&Desc {
 +                    dimension: Dimension::Tex2d,
-+                    width: 1021,
-+                    height: 691,
++                    width,
++                    height,
 +                    depth: 2,
 +                    mips: 4,
 +                    element_bytes,
-+                    block: 4,
++                    block,
 +                    samples: 1,
 +                    swizzle,
 +                })
@@ -821,23 +1116,23 @@ index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c4
 +                                pitch,
 +                                primary
 +                            ),
-+                            "no Arc dispatch for {swizzle:?}, {element_bytes} B, mip {mip}, slice {slice}"
++                            "no secondary dispatch for {swizzle:?}, block {block}, {element_bytes} B, mip {mip}, slice {slice}"
 +                        );
 +                        assert!(
 +                            actual == expected,
-+                            "byte mismatch in {swizzle:?}, {element_bytes} B, mip {mip}, slice {slice}"
++                            "byte mismatch in {swizzle:?}, block {block}, {element_bytes} B, mip {mip}, slice {slice}"
 +                        );
 +                        cases += 1;
 +                    }
 +                }
 +            }
 +        }
-+        assert!(cases >= 24);
-+        eprintln!("{cases} Arc dispatches matched CPU bytes, including row padding.");
++        assert!(cases >= 12 * element_sizes.len());
++        cases
 +    }
 +}
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 3ddd490a269f07210db71e6b820b7c36708e0b7a..3ab6e9fc1a77b8d301a369447e8b7ad2075db289 100644
+index 3ddd490..3ab6e9f 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
 @@ -20,6 +20,9 @@ pub mod framewaits;
@@ -851,7 +1146,7 @@ index 3ddd490a269f07210db71e6b820b7c36708e0b7a..3ab6e9fc1a77b8d301a369447e8b7ad2
  mod texheap;
  mod barriers;
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 34a7edc74895c34501819bbd52b9bbf8ae42dee5..3ebea293ecb1ddf385dad2c81ff7e39b3034f365 100644
+index 34a7edc..3ebea29 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -1074,14 +1074,14 @@ pub fn landed(into: Destination, ok: bool) {
@@ -929,7 +1224,7 @@ index 34a7edc74895c34501819bbd52b9bbf8ae42dee5..3ebea293ecb1ddf385dad2c81ff7e39b
              let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
              let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
 diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
-index c549e01ee67d4b935f4589d6f343b6f86cc3cfad..b99b4ca33e6bf77321cade42c24625253324bde4 100644
+index c549e01..b99b4ca 100644
 --- a/crates/larp-gpu/src/pipeline/manifest.rs
 +++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -159,7 +159,9 @@ pub(crate) fn load() {
@@ -944,7 +1239,7 @@ index c549e01ee67d4b935f4589d6f343b6f86cc3cfad..b99b4ca33e6bf77321cade42c2462525
          Ok(bytes) => match decode(&bytes, &identity) {
              Some(entries) => (entries, "this build's"),
 diff --git a/crates/larp-gpu/src/texture.rs b/crates/larp-gpu/src/texture.rs
-index acf9f955d125051ea6d8c55e1c768ddf03d73c0f..b629a8fa00c510086ecc03854e9fe028e88a4f0e 100644
+index acf9f95..b629a8f 100644
 --- a/crates/larp-gpu/src/texture.rs
 +++ b/crates/larp-gpu/src/texture.rs
 @@ -405,6 +405,12 @@ pub(crate) struct Part {

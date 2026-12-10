@@ -5,17 +5,17 @@ $ErrorActionPreference = 'Stop'
 $root = Get-ArcRoot $LarpRoot
 $mutex = Enter-ArcLock $root
 try {
-    $arc = Get-ArcChild $root 'bin-arc'
+    $arc = Get-ArcChild $root 'bin-secondary'
     $entry = Get-ArcChild $root $ArcEntryName
     if (!(Test-Path -LiteralPath $arc)) {
         if (Test-Path -LiteralPath $entry) { throw "The ownership record is missing. Inspect $entry manually." }
-        Write-Host 'The Arc build is already uninstalled.'
+        Write-Host 'The secondary GPU build is already uninstalled.'
         return
     }
     $manifest = Get-ArcManifest $arc
     $exe = Get-ArcChild $arc 'larp.exe'
     foreach ($p in @(Get-Process -Name larp -ErrorAction SilentlyContinue)) {
-        if ($p.Path -eq $exe) { throw 'Close the running Arc build before uninstalling.' }
+        if ($p.Path -eq $exe) { throw 'Close the running secondary GPU build before uninstalling.' }
     }
     # Preflight all paths before touching anything. The explicit file list protects
     # added files, and the per-file hashes protect edits to the installed copies.
@@ -36,5 +36,5 @@ try {
     [IO.File]::Delete((Get-ArcChild $arc $ArcMarker))
     if (!([IO.Directory]::GetFileSystemEntries($arc))) { [IO.Directory]::Delete($arc,$false) }
     else { Write-Warning "Additional or modified files remain in $arc" }
-    Write-Host 'Arc package uninstalled.'
+    Write-Host 'Secondary GPU package uninstalled.'
 } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
