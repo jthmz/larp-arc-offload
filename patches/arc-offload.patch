@@ -1,0 +1,972 @@
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index a5fa043fca0bbe4d6749904313ee5ff6e091977b..b83d1011b03889d66a54df6ef95ae15d86238249 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -22,6 +22,7 @@ windows = { workspace = true, features = [
+     "Win32_Devices_Display",
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D_Fxc",
++    "Win32_Graphics_Direct3D11",
+     "Win32_Graphics_Direct3D12",
+     "Win32_Graphics_Dxgi",
+     "Win32_Graphics_Dxgi_Common",
+diff --git a/crates/larp-gpu/src/arc_compute.rs b/crates/larp-gpu/src/arc_compute.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..74f2f3b402baff92f3716002dec32e1b21fda41f
+--- /dev/null
++++ b/crates/larp-gpu/src/arc_compute.rs
+@@ -0,0 +1,412 @@
++//! A separate D3D11 compute device for tile conversions on an Intel Arc A380.
++
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use windows::Win32::Foundation::{E_POINTER, HANDLE, HMODULE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT};
++use windows::Win32::Graphics::{
++    Direct3D::{
++        D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D11_SRV_DIMENSION_BUFFEREX,
++        Fxc::D3DCompile,
++    },
++    Direct3D11::*,
++    Dxgi::{
++        Common::DXGI_FORMAT_R32_TYPELESS, CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
++        DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter,
++        IDXGIDevice2, IDXGIFactory1,
++    },
++};
++use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
++use windows::core::{Error, Interface, Result, s};
++
++use crate::arc_layout::Plan;
++
++const MAX_BUFFER: usize = 64 * 1024 * 1024;
++const READBACK_TIMEOUT_MS: u32 = 100;
++const FIRST_READBACK_TIMEOUT_MS: u32 = 500;
++
++enum State {
++    New,
++    Ready(Worker),
++    Disabled,
++}
++
++struct Worker {
++    adapter: LUID,
++    device: ID3D11Device,
++    context: ID3D11DeviceContext,
++    dxgi: IDXGIDevice2,
++    copied: &'static OwnedHandle,
++    shader: ID3D11ComputeShader,
++    constants: ID3D11Buffer,
++    buffers: Option<Buffers>,
++    reported: bool,
++}
++
++struct Buffers {
++    capacity: usize,
++    input: ID3D11Buffer,
++    srv: ID3D11ShaderResourceView,
++    output: ID3D11Buffer,
++    uav: ID3D11UnorderedAccessView,
++    readback: ID3D11Buffer,
++}
++
++fn buffer(device: &ID3D11Device, desc: D3D11_BUFFER_DESC) -> Result<ID3D11Buffer> {
++    let mut buf = None;
++    unsafe { device.CreateBuffer(&desc, None, Some(&mut buf))? };
++    Ok(buf.ok_or(E_POINTER)?)
++}
++
++impl Buffers {
++    fn new(device: &ID3D11Device, capacity: usize) -> Result<Self> {
++        let raw = D3D11_BUFFER_DESC {
++            ByteWidth: capacity as u32,
++            Usage: D3D11_USAGE_DEFAULT,
++            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
++            ..Default::default()
++        };
++        let input = buffer(
++            device,
++            D3D11_BUFFER_DESC {
++                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
++                ..raw
++            },
++        )?;
++        let output = buffer(
++            device,
++            D3D11_BUFFER_DESC {
++                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
++                ..raw
++            },
++        )?;
++        let readback = buffer(
++            device,
++            D3D11_BUFFER_DESC {
++                ByteWidth: raw.ByteWidth,
++                Usage: D3D11_USAGE_STAGING,
++                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
++                ..Default::default()
++            },
++        )?;
++
++        let num_words = raw.ByteWidth / 4;
++        let mut srv = None;
++        let mut uav = None;
++        unsafe {
++            device.CreateShaderResourceView(
++                &input,
++                Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
++                    Format: DXGI_FORMAT_R32_TYPELESS,
++                    ViewDimension: D3D11_SRV_DIMENSION_BUFFEREX,
++                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
++                        BufferEx: D3D11_BUFFEREX_SRV {
++                            FirstElement: 0,
++                            NumElements: num_words,
++                            Flags: D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32,
++                        },
++                    },
++                }),
++                Some(&mut srv),
++            )?;
++            device.CreateUnorderedAccessView(
++                &output,
++                Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
++                    Format: DXGI_FORMAT_R32_TYPELESS,
++                    ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
++                    Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
++                        Buffer: D3D11_BUFFER_UAV {
++                            FirstElement: 0,
++                            NumElements: num_words,
++                            Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
++                        },
++                    },
++                }),
++                Some(&mut uav),
++            )?;
++        }
++        Ok(Self {
++            capacity,
++            input,
++            srv: srv.ok_or(E_POINTER)?,
++            output,
++            uav: uav.ok_or(E_POINTER)?,
++            readback,
++        })
++    }
++}
++
++impl Worker {
++    fn create(primary: LUID) -> Result<Self> {
++        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
++        let (adapter, desc) = (0..32)
++            .find_map(|index| {
++                let adapter = unsafe { factory.EnumAdapters1(index) }.ok()?;
++                let desc = unsafe { adapter.GetDesc1() }.ok()?;
++                (desc.VendorId == 0x8086
++                    && desc.DeviceId == 0x56a5
++                    && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
++                    && desc.AdapterLuid != primary)
++                    .then_some((adapter, desc))
++            })
++            .ok_or(DXGI_ERROR_NOT_FOUND)?;
++
++        let mut device = None;
++        let mut context = None;
++        let mut code = None;
++        let mut shader = None;
++        let source = include_str!("arc_detile.hlsl");
++        let adapter: IDXGIAdapter = adapter.cast()?;
++        let device = unsafe {
++            D3D11CreateDevice(
++                &adapter,
++                D3D_DRIVER_TYPE_UNKNOWN,
++                HMODULE::default(),
++                D3D11_CREATE_DEVICE_FLAG::default(),
++                Some(&[D3D_FEATURE_LEVEL_11_0]),
++                D3D11_SDK_VERSION,
++                Some(&mut device),
++                None,
++                Some(&mut context),
++            )?;
++            let device = device.ok_or(E_POINTER)?;
++            D3DCompile(
++                source.as_ptr().cast(),
++                source.len(),
++                s!("arc_detile.hlsl"),
++                None,
++                None,
++                s!("main"),
++                s!("cs_5_0"),
++                0,
++                0,
++                &mut code,
++                None,
++            )?;
++            let code = code.ok_or(E_POINTER)?;
++            let bytes =
++                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize());
++            device.CreateComputeShader(bytes, None, Some(&mut shader))?;
++            device
++        };
++        let constants = buffer(
++            &device,
++            D3D11_BUFFER_DESC {
++                ByteWidth: 32,
++                Usage: D3D11_USAGE_DEFAULT,
++                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
++                ..Default::default()
++            },
++        )?;
++        let name_len = desc
++            .Description
++            .iter()
++            .position(|ch| *ch == 0)
++            .unwrap_or(desc.Description.len());
++        // Only one submission can own the worker. Its auto-reset event stays
++        // valid even if a timeout disables the worker before DXGI signals it.
++        static COPIED: OnceLock<Result<OwnedHandle>> = OnceLock::new();
++        let copied = COPIED
++            .get_or_init(|| unsafe {
++                let event = CreateEventW(None, false, false, None)?;
++                Ok(OwnedHandle::from_raw_handle(event.0))
++            })
++            .as_ref()
++            .map_err(Clone::clone)?;
++        let dxgi = device.cast()?;
++        tracing::info!(adapter = %String::from_utf16_lossy(&desc.Description[..name_len]),
++            luid_high = desc.AdapterLuid.HighPart, luid_low = desc.AdapterLuid.LowPart,
++            "detiling: created secondary D3D11 compute device");
++        Ok(Self {
++            adapter: desc.AdapterLuid,
++            device,
++            context: context.ok_or(E_POINTER)?,
++            dxgi,
++            copied,
++            shader: shader.ok_or(E_POINTER)?,
++            constants,
++            buffers: None,
++            reported: false,
++        })
++    }
++
++    fn dispatch(
++        &mut self,
++        plan: &Plan,
++        src: &[u8],
++        dst: &mut [u8],
++        pitch: usize,
++        output_size: usize,
++    ) -> Result<()> {
++        let size = src.len().max(output_size);
++        if self.buffers.as_ref().is_none_or(|b| b.capacity < size) {
++            self.buffers = Some(Buffers::new(&self.device, size.next_power_of_two())?);
++        }
++        let buffers = self.buffers.as_ref().ok_or(E_POINTER)?;
++        let byte_range = |bytes: usize| D3D11_BOX {
++            right: bytes as u32,
++            bottom: 1,
++            back: 1,
++            ..Default::default()
++        };
++        let ctx = &self.context;
++        let timeout_ms = if self.reported {
++            READBACK_TIMEOUT_MS
++        } else {
++            FIRST_READBACK_TIMEOUT_MS
++        };
++        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
++        // Only update or copy the submitted ranges. Capacity can exceed either slice.
++        unsafe {
++            ctx.UpdateSubresource(
++                &buffers.input,
++                0,
++                Some(&byte_range(src.len())),
++                src.as_ptr().cast(),
++                0,
++                0,
++            );
++            ctx.UpdateSubresource(
++                &self.constants,
++                0,
++                None,
++                plan.constants.as_ptr().cast(),
++                0,
++                0,
++            );
++            ctx.CSSetShader(&self.shader, None);
++            ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&Some(self.constants.clone()))));
++            ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&Some(buffers.srv.clone()))));
++            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(buffers.uav.clone())), None);
++            ctx.Dispatch(plan.groups[0], plan.groups[1], 1);
++            ctx.CSSetShaderResources(0, Some(&[None]));
++            ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
++            ctx.CopySubresourceRegion(
++                &buffers.readback,
++                0,
++                0,
++                0,
++                0,
++                &buffers.output,
++                0,
++                Some(&byte_range(output_size)),
++            );
++            ctx.Flush();
++            let event = HANDLE(self.copied.as_raw_handle());
++            self.dxgi.EnqueueSetEvent(event)?;
++            let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
++            match WaitForSingleObject(event, timeout_ms) {
++                WAIT_OBJECT_0 => (),
++                WAIT_TIMEOUT => return Err(DXGI_ERROR_WAIT_TIMEOUT.into()),
++                _ => return Err(Error::from_thread()),
++            }
++            // The Arc driver can still return WAS_STILL_DRAWING after signaling the event.
++            // Keep the wait bounded even if the staging resource never becomes mappable.
++            loop {
++                match ctx.Map(
++                    &buffers.readback,
++                    0,
++                    D3D11_MAP_READ,
++                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
++                    Some(&mut mapped),
++                ) {
++                    Ok(()) => break,
++                    Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
++                        if Instant::now() >= deadline {
++                            return Err(DXGI_ERROR_WAIT_TIMEOUT.into());
++                        }
++                        std::thread::sleep(Duration::from_millis(1));
++                    }
++                    Err(error) => return Err(error),
++                }
++            }
++        }
++        // The staging buffer is at least output_size bytes. Each destination row
++        // has room for row_bytes, including a final row without trailing padding.
++        unsafe {
++            if mapped.pData.is_null() {
++                ctx.Unmap(&buffers.readback, 0);
++                return Err(E_POINTER.into());
++            }
++            let compact = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), output_size);
++            for (row, data) in dst
++                .chunks_mut(pitch)
++                .zip(compact.chunks_exact(plan.row_bytes))
++            {
++                row[..plan.row_bytes].copy_from_slice(data);
++            }
++            ctx.Unmap(&buffers.readback, 0);
++        }
++        if !self.reported {
++            self.reported = true;
++            tracing::info!(
++                input_bytes = src.len(),
++                output_bytes = output_size,
++                "detiling: first Arc GPU readback completed"
++            );
++        }
++        Ok(())
++    }
++}
++
++/// Returns false before writing any destination bytes if the CPU should do the work.
++pub(crate) fn try_detile(
++    plan: &Plan,
++    tiled: &[u8],
++    linear: &mut [u8],
++    pitch: usize,
++    primary: LUID,
++) -> bool {
++    let Some(src) = tiled.get(plan.source.clone()) else {
++        return false;
++    };
++    let Some(output_size) = plan.rows.checked_mul(plan.row_bytes) else {
++        return false;
++    };
++    if src.is_empty()
++        || src.len() > MAX_BUFFER
++        || src.len() % 4 != 0
++        || output_size == 0
++        || output_size > MAX_BUFFER
++        || output_size % 4 != 0
++        || pitch < plan.row_bytes
++        || plan.groups.iter().any(|&n| !(1..=65535).contains(&n))
++    {
++        return false;
++    }
++    let Some(required) = (plan.rows - 1)
++        .checked_mul(pitch)
++        .and_then(|n| n.checked_add(plan.row_bytes))
++    else {
++        return false;
++    };
++    let Some(dst) = linear.get_mut(..required) else {
++        return false;
++    };
++    static STATE: Mutex<State> = Mutex::new(State::New);
++    let Ok(mut state) = STATE.try_lock() else {
++        return false;
++    };
++    if matches!(*state, State::New) {
++        *state = match Worker::create(primary) {
++            Ok(worker) => State::Ready(worker),
++            Err(error) => {
++                tracing::warn!(%error, "detiling: Arc initialization unavailable, using CPU");
++                State::Disabled
++            }
++        };
++    }
++    let State::Ready(worker) = &mut *state else {
++        return false;
++    };
++    if worker.adapter == primary {
++        return false;
++    }
++    if let Err(error) = worker.dispatch(plan, src, dst, pitch, output_size) {
++        tracing::warn!(%error, "detiling: Arc transfer failed, using CPU");
++        *state = State::Disabled;
++        return false;
++    }
++    true
++}
+diff --git a/crates/larp-gpu/src/arc_detile.hlsl b/crates/larp-gpu/src/arc_detile.hlsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c3ceba877a1ac69e48f385e62e4dfec28ffb8b6
+--- /dev/null
++++ b/crates/larp-gpu/src/arc_detile.hlsl
+@@ -0,0 +1,40 @@
++// Reorder BC blocks into compact rows; the GPU never decompresses their colors.
++cbuffer LayoutConstants : register(b0) {
++    uint width;
++    uint height;
++    uint blockBytes;
++    uint tilesPerRow;
++    uint tileWidthShift;
++    uint tileHeightShift;
++    uint xShifts;
++    uint yShifts;
++};
++ByteAddressBuffer tiled : register(t0);
++RWByteAddressBuffer linearRows : register(u0);
++
++uint spread(uint coordinate, uint shifts) {
++    uint result = 0;
++    while (coordinate != 0) {
++        result |= (coordinate & 1u) << (shifts & 15u);
++        coordinate >>= 1;
++        shifts >>= 4;
++    }
++    return result;
++}
++
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= width || id.y >= height)
++        return;
++
++    uint tile = (id.y >> tileHeightShift) * tilesPerRow + (id.x >> tileWidthShift);
++    uint tileBase = (tile << (tileWidthShift + tileHeightShift)) * blockBytes;
++    uint inX = id.x & ((1u << tileWidthShift) - 1u);
++    uint inY = id.y & ((1u << tileHeightShift) - 1u);
++    uint source = tileBase + spread(inX, xShifts) + spread(inY, yShifts);
++    uint target = (id.y * width + id.x) * blockBytes;
++    if (blockBytes == 8)
++        linearRows.Store2(target, tiled.Load2(source));
++    else
++        linearRows.Store4(target, tiled.Load4(source));
++}
+diff --git a/crates/larp-gpu/src/arc_layout.rs b/crates/larp-gpu/src/arc_layout.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..814f3074ee8c0564b5cb2fd18ac6d35d7f8f03b2
+--- /dev/null
++++ b/crates/larp-gpu/src/arc_layout.rs
+@@ -0,0 +1,213 @@
++//! One independent streamed mip for the secondary adapter. Derive the console's
++//! intra-tile swizzle from the host layout's address calculation, so the shader
++//! needs neither a copy of the addrlib tables nor per-element CPU work.
++
++use std::ops::Range;
++
++use larp_formats::texture::{Dimension, Layout, Swizzle};
++
++pub(crate) struct Plan {
++    pub(crate) source: Range<usize>,
++    pub(crate) constants: [u32; 8],
++    pub(crate) groups: [u32; 2],
++    pub(crate) row_bytes: usize,
++    pub(crate) rows: usize,
++}
++
++impl Plan {
++    pub(crate) fn new(layout: &Layout, mip: u32, slice: u32, source_len: usize) -> Option<Self> {
++        let d = &layout.desc;
++        let m = layout.mips.get(mip as usize)?;
++        let [tile_width, tile_height, tile_depth] = layout.block;
++        if d.dimension != Dimension::Tex2d
++            || d.block != 4
++            || !matches!(d.element_bytes, 8 | 16)
++            || d.samples != 1
++            || !matches!(
++                d.swizzle,
++                Swizzle::SW_256B_S
++                    | Swizzle::SW_256B_D
++                    | Swizzle::SW_4KB_S
++                    | Swizzle::SW_4KB_D
++                    | Swizzle::SW_64KB_S
++                    | Swizzle::SW_64KB_D
++            )
++            || !layout.addressable()
++            || m.tail.is_some()
++            || slice >= layout.slices
++            || m.depth != 1
++            || tile_depth != 1
++            || !tile_width.is_power_of_two()
++            || !tile_height.is_power_of_two()
++            || m.width > m.pitch
++            || m.height > m.rows
++            || !m.pitch.is_multiple_of(tile_width)
++            || !m.rows.is_multiple_of(tile_height)
++        {
++            return None;
++        }
++
++        let base = layout.offset(mip, 0, 0, slice).ok()?;
++        // All source and destination offsets in ByteAddressBuffer are u32.
++        let bytes = m.pitch.checked_mul(m.rows)?.checked_mul(d.element_bytes)?;
++        let start = usize::try_from(base).ok()?;
++        let end = start.checked_add(bytes as usize)?;
++        if end > source_len || bytes == 0 {
++            return None;
++        }
++
++        // Within a supported standalone macro-tile each coordinate bit maps
++        // to one byte-address bit. Each nibble holds that bit's shift (0..15).
++        // Bits above a short mip's width/height never appear in the dispatch.
++        let basis = |axis: usize, tile_dim: u32, extent: u32| -> Option<u32> {
++            let mut shifts = 0;
++            for bit in 0..tile_dim.ilog2() {
++                let value = 1 << bit;
++                if value >= extent {
++                    break;
++                }
++                let (x, y) = if axis == 0 { (value, 0) } else { (0, value) };
++                let offset = layout.offset(mip, x, y, slice).ok()?.checked_sub(base)?;
++                if !offset.is_power_of_two() || offset >= layout.alignment || bit >= 8 {
++                    return None;
++                }
++                shifts |= offset.trailing_zeros() << (4 * bit);
++            }
++            Some(shifts)
++        };
++        let x_shifts = basis(0, tile_width, m.width)?;
++        let y_shifts = basis(1, tile_height, m.height)?;
++        Some(Self {
++            source: start..end,
++            constants: [
++                m.width,
++                m.height,
++                d.element_bytes,
++                m.pitch / tile_width,
++                tile_width.ilog2(),
++                tile_height.ilog2(),
++                x_shifts,
++                y_shifts,
++            ],
++            groups: [m.width.div_ceil(8), m.height.div_ceil(8)],
++            row_bytes: usize::try_from(m.width.checked_mul(d.element_bytes)?).ok()?,
++            rows: m.height as usize,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use larp_formats::texture::Desc;
++
++    fn desc() -> Desc {
++        Desc {
++            dimension: Dimension::Tex2d,
++            width: 529,
++            height: 301,
++            depth: 2,
++            mips: 8,
++            element_bytes: 8,
++            block: 4,
++            samples: 1,
++            swizzle: Swizzle::SW_64KB_S,
++        }
++    }
++
++    // Byte-level emulator of the compute invocation. Compare the complete
++    // compact rows (including partial edge tiles) against the original detiler.
++    fn unfold(mut coordinate: u32, mut shifts: u32) -> usize {
++        let mut result = 0;
++        while coordinate != 0 {
++            result |= (coordinate & 1) << (shifts & 15);
++            coordinate >>= 1;
++            shifts >>= 4;
++        }
++        result as usize
++    }
++
++    #[test]
++    fn shader_addresses_match_cpu_rows() {
++        for swizzle in [
++            Swizzle::SW_256B_S,
++            Swizzle::SW_256B_D,
++            Swizzle::SW_4KB_S,
++            Swizzle::SW_4KB_D,
++            Swizzle::SW_64KB_S,
++            Swizzle::SW_64KB_D,
++        ] {
++            for element_bytes in [8, 16] {
++                let layout = Layout::new(&Desc {
++                    swizzle,
++                    element_bytes,
++                    ..desc()
++                })
++                .unwrap();
++                let mut state = 42u32;
++                let source: Vec<u8> = (0..layout.size)
++                    .map(|_| {
++                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
++                        (state >> 24) as u8
++                    })
++                    .collect();
++                for mip in 0..layout.first_tail_mip {
++                    for slice in 0..layout.slices {
++                        let p = Plan::new(&layout, mip, slice, source.len()).unwrap();
++                        let [width, height, stride, tiles, sx, sy, ax, ay] = p.constants;
++                        let region = &source[p.source.clone()];
++                        assert_eq!(p.groups, [width.div_ceil(8), height.div_ceil(8)]);
++                        let size = p.rows * p.row_bytes;
++                        let mut expected = vec![0; size];
++                        layout
++                            .detile(&source, mip, slice, &mut expected, p.row_bytes, size)
++                            .unwrap();
++                        for y in 0..height {
++                            for x in 0..width {
++                                let tile = (y >> sy) * tiles + (x >> sx);
++                                let at = ((tile << (sx + sy)) * stride) as usize
++                                    + unfold(x & ((1 << sx) - 1), ax)
++                                    + unfold(y & ((1 << sy) - 1), ay);
++                                let out = (y * width + x) as usize * stride as usize;
++                                assert_eq!(
++                                    &region[at..at + stride as usize],
++                                    &expected[out..out + stride as usize]
++                                );
++                            }
++                        }
++                        assert!(Plan::new(&layout, mip, slice, p.source.end - 1).is_none());
++                    }
++                }
++                assert!(Plan::new(&layout, layout.first_tail_mip, 0, source.len()).is_none());
++                assert!(Plan::new(&layout, 0, layout.slices, source.len()).is_none());
++            }
++        }
++    }
++
++    #[test]
++    fn unsupported_layouts_use_cpu() {
++        for d in [
++            Desc {
++                swizzle: Swizzle::SW_64KB_S_X,
++                ..desc()
++            },
++            Desc {
++                swizzle: Swizzle::LINEAR,
++                ..desc()
++            },
++            Desc { block: 1, ..desc() },
++            Desc {
++                samples: 2,
++                mips: 1,
++                ..desc()
++            },
++            Desc {
++                dimension: Dimension::Tex3d,
++                ..desc()
++            },
++        ] {
++            let layout = Layout::new(&d).unwrap();
++            assert!(Plan::new(&layout, 0, 0, layout.size as usize).is_none());
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/arc_stream.rs b/crates/larp-gpu/src/arc_stream.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3427a160a91cfe8858369204bf988c46c212615
+--- /dev/null
++++ b/crates/larp-gpu/src/arc_stream.rs
+@@ -0,0 +1,137 @@
++//! Opt-in secondary-adapter work for streamed texture uploads.
++
++use std::sync::LazyLock;
++
++use larp_formats::texture::Layout;
++
++use crate::arc_layout::Plan;
++use crate::texture::Part;
++
++const MIN_BYTES: usize = 256 * 1024;
++const MAX_BYTES: usize = 4 * 1024 * 1024;
++static ENABLED: LazyLock<bool> = LazyLock::new(|| {
++    let enabled = std::env::var_os("LARP_ARC_DETILE").is_some_and(|value| value == "1");
++    if enabled {
++        tracing::info!("Arc texture offload requested for streamed BC mips");
++    }
++    enabled
++});
++
++pub(crate) fn enabled() -> bool {
++    *ENABLED
++}
++
++pub(crate) fn detile(layout: &Layout, tiled: &[u8], part: &Part, linear: &mut [u8]) -> bool {
++    if !enabled() || linear.len() < MIN_BYTES {
++        return false;
++    }
++    let Some(plan) = Plan::new(layout, part.mip, part.slice, tiled.len()) else {
++        return false;
++    };
++    let pitch = part.footprint.Footprint.RowPitch as usize;
++    let bytes = plan.row_bytes.saturating_mul(plan.rows);
++    if !(MIN_BYTES..=MAX_BYTES).contains(&bytes)
++        || plan.source.len() > MAX_BYTES
++        || plan.rows != part.rows as usize
++        || plan.row_bytes > pitch
++    {
++        return false;
++    }
++    let Some(host) = crate::host::host_if_initialized() else {
++        return false;
++    };
++    // SAFETY: the host keeps the render device alive. Its adapter must be excluded.
++    let primary = unsafe { host.device.GetAdapterLuid() };
++    crate::arc_compute::try_detile(&plan, tiled, linear, pitch, primary)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use larp_formats::texture::{Desc, Dimension, Swizzle};
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
++    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
++
++    #[test]
++    #[ignore = "requires a hardware NVIDIA render adapter and a distinct Intel Arc A380"]
++    fn real_arc_matches_cpu_on_nvidia_host() {
++        larp_core::logging::init();
++        // SAFETY: enumerate installed adapters and create an owned D3D12 device.
++        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
++        let (adapter, desc) = (0..)
++            .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
++            .filter_map(|a| Some((a.clone(), unsafe { a.GetDesc1() }.ok()?)))
++            .find(|(_, d)| d.VendorId == 0x10de)
++            .expect("NVIDIA adapter required");
++        let mut device: Option<ID3D12Device> = None;
++        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
++        let primary = unsafe { device.as_ref().unwrap().GetAdapterLuid() };
++        assert_eq!(primary, desc.AdapterLuid);
++        let name = String::from_utf16_lossy(&desc.Description);
++        eprintln!("Render device: {}", name.trim_end_matches('\0'));
++
++        let mut cases = 0;
++        for swizzle in [
++            Swizzle::SW_256B_S,
++            Swizzle::SW_256B_D,
++            Swizzle::SW_4KB_S,
++            Swizzle::SW_4KB_D,
++            Swizzle::SW_64KB_S,
++            Swizzle::SW_64KB_D,
++        ] {
++            for element_bytes in [8, 16] {
++                let layout = Layout::new(&Desc {
++                    dimension: Dimension::Tex2d,
++                    width: 1021,
++                    height: 691,
++                    depth: 2,
++                    mips: 4,
++                    element_bytes,
++                    block: 4,
++                    samples: 1,
++                    swizzle,
++                })
++                .unwrap();
++                let mut seed = 0x3429_0aad_u32;
++                let tiled: Vec<u8> = (0..layout.size)
++                    .map(|_| {
++                        seed ^= seed << 13;
++                        seed ^= seed >> 17;
++                        seed ^= seed << 5;
++                        (seed >> 24) as u8
++                    })
++                    .collect();
++                for mip in 0..layout.first_tail_mip.min(2) {
++                    for slice in 0..2 {
++                        let plan = Plan::new(&layout, mip, slice, tiled.len()).unwrap();
++                        let pitch = plan.row_bytes.next_multiple_of(256) + 256;
++                        let span = (plan.rows - 1) * pitch + plan.row_bytes;
++                        let mut expected = vec![0x93; span];
++                        let mut actual = expected.clone();
++                        layout
++                            .detile(&tiled, mip, slice, &mut expected, pitch, span)
++                            .unwrap();
++                        assert!(
++                            crate::arc_compute::try_detile(
++                                &plan,
++                                &tiled,
++                                &mut actual,
++                                pitch,
++                                primary
++                            ),
++                            "no Arc dispatch for {swizzle:?}, {element_bytes} B, mip {mip}, slice {slice}"
++                        );
++                        assert!(
++                            actual == expected,
++                            "byte mismatch in {swizzle:?}, {element_bytes} B, mip {mip}, slice {slice}"
++                        );
++                        cases += 1;
++                    }
++                }
++            }
++        }
++        assert!(cases >= 24);
++        eprintln!("{cases} Arc dispatches matched CPU bytes, including row padding.");
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 3ddd490a269f07210db71e6b820b7c36708e0b7a..3ab6e9fc1a77b8d301a369447e8b7ad2075db289 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -20,6 +20,9 @@ pub mod framewaits;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
+ mod allocators;
++mod arc_compute;
++mod arc_layout;
++mod arc_stream;
+ mod askwhy;
+ mod texheap;
+ mod barriers;
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 34a7edc74895c34501819bbd52b9bbf8ae42dee5..3ebea293ecb1ddf385dad2c81ff7e39b3034f365 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1074,14 +1074,14 @@ pub fn landed(into: Destination, ok: bool) {
+     let (id, d, shape, new, origin) = match work {
+         Work::Check(check, image) => {
+             let image = shifted_image(image);
+-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
++            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DetileSite::Check, true);
+             // (Its upload is not queued: the found texture stays as it is.)
+             compare(&check, handle, &d.hashes);
+             return;
+         }
+         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+             let image = shifted_image(image);
+-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
++            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DetileSite::Storage, kept_check());
+             (id, d, shape, new, origin)
+         }
+     };
+@@ -1248,6 +1248,13 @@ fn relocated(
+     r
+ }
+ 
++#[derive(Clone, Copy)]
++enum DetileSite {
++    Storage,
++    Check,
++    Placement,
++}
++
+ /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
+ /// range's image from `offset` (`bytes`) into upload memory, as uploads into
+ /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
+@@ -1258,7 +1265,7 @@ fn relocated(
+ ///
+ /// `image`: the layout the range's bytes are in and the title level its
+ /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
+-/// The bytes detiled are counted in `count`. With `hashes`, each piece
++/// The bytes detiled are counted by site. With `hashes`, each piece
+ /// detiled is hashed ([`Detiled::hashes`]).
+ #[allow(clippy::too_many_arguments)]
+ fn detile(
+@@ -1269,10 +1276,14 @@ fn detile(
+     bytes: &[u8],
+     cpu: bool,
+     image: Option<&(larp_formats::texture::Layout, u32)>,
+-    count: usize,
++    site: DetileSite,
+     hashes: bool,
+ ) -> Detiled {
+     let _zone = larp_tracy::zone!("mips: detile a read");
++    let count = match site {
++        DetileSite::Placement => LOADED_BYTES,
++        DetileSite::Storage | DetileSite::Check => DETILED_BYTES,
++    };
+     let mut d = Detiled {
+         upload: None,
+         base: std::ptr::null(),
+@@ -1357,7 +1368,7 @@ fn detile(
+             .iter()
+             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+             .collect();
+-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
++        if !crate::texture::detile_parts(r, bytes, data, &detile_parts, matches!(site, DetileSite::Storage)) {
+             add(NOT_DETILED, 1);
+             continue;
+         }
+@@ -1973,7 +1984,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+     match (&shape, &hosted) {
+         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+             let mips = shape.layout().desc.mips;
+-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
++            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, DetileSite::Placement, false);
+             let layout = shape.layout();
+             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index c549e01ee67d4b935f4589d6f343b6f86cc3cfad..b99b4ca33e6bf77321cade42c24625253324bde4 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -159,7 +159,9 @@ pub(crate) fn load() {
+     };
+     let began = std::time::Instant::now();
+     let Some(identity) = identity_now(dir) else { return };
+-    let path = dir.join(FILE);
++    // The manifest includes the executable hash. Keep both builds' warm-start
++    // indexes when the opt-in build uses the same cached driver blobs.
++    let path = dir.join(if crate::arc_stream::enabled() { "warm-manifest-arc-v1.bin" } else { FILE });
+     let (entries, found) = match std::fs::read(&path) {
+         Ok(bytes) => match decode(&bytes, &identity) {
+             Some(entries) => (entries, "this build's"),
+diff --git a/crates/larp-gpu/src/texture.rs b/crates/larp-gpu/src/texture.rs
+index acf9f955d125051ea6d8c55e1c768ddf03d73c0f..b629a8fa00c510086ecc03854e9fe028e88a4f0e 100644
+--- a/crates/larp-gpu/src/texture.rs
++++ b/crates/larp-gpu/src/texture.rs
+@@ -405,6 +405,12 @@ pub(crate) struct Part {
+ /// reach) into upload memory at `data`. False if one could not be detiled
+ /// (said once).
+ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
++    detile_parts(layout, tiled, data, parts, false)
++}
++
++/// Only DirectStorage workers may wait for a secondary adapter. Placement,
++/// diagnostics and render-thread callers keep their original CPU path.
++pub(crate) fn detile_parts(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part], stream: bool) -> bool {
+     let _zone = larp_tracy::zone!("texture: detile");
+     for p in parts {
+         let f = p.footprint.Footprint;
+@@ -412,6 +418,9 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8],
+         let len = pitch * p.rows as usize * f.Depth as usize;
+         // SAFETY: the caller's upload memory holds every part's footprint.
+         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
++        if stream && f.Depth == 1 && crate::arc_stream::detile(layout, tiled, p, linear) {
++            continue;
++        }
+         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
+             return false;
