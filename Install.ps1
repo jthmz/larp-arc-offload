@@ -21,15 +21,21 @@ function Copy-ArcAsset([IO.FileSystemInfo]$Item, [string]$Destination) {
 function Build-ArcLauncher([string]$Stock) {
     $text = [IO.File]::ReadAllText($Stock)
     $anchor = '$env:LARP_DS_TRIGGERS = ''1'''
+    $arcEnv = '$env:LARP_ARC_DETILE = ''1'''
+    $logEnv = '$env:LARP_LOG = ''info'''
+    $stockConsole = "if (`$SeriesS) { `$args_ += @('--console', 'series-s') }"
+    $explicitConsole = "`$args_ += @('--console', `$(if (`$SeriesS) { 'series-s' } else { 'series-x' }))"
     $header = 'if (Test-Path -LiteralPath $buildFile) { Write-Host ((Get-Content -LiteralPath $buildFile -TotalCount 1) + '' - official builds: github.com/larpcity/larp/releases'') }'
-    $text = $text.Replace($anchor, $anchor + [Environment]::NewLine + '$env:LARP_ARC_DETILE = ''1''')
+    $text = $text.Replace($anchor, (@($anchor,$arcEnv,$logEnv) -join [Environment]::NewLine))
+    $text = $text.Replace($stockConsole, $explicitConsole)
     $text = $text.Replace('Join-Path $logs ''play.log''','Join-Path $logs ''arc-play.log''')
     $text = $text.Replace($header, 'Write-Host ''Larp v1.3.0 with community Arc A380 texture streaming''')
     # Powershell wildcard expansion would misread literal brackets in library paths.
     $text = $text.Replace('Test-Path $','Test-Path -LiteralPath $').Replace('Get-Content $','Get-Content -LiteralPath $')
     $text = $text.Replace('Set-Location $here','Set-Location -LiteralPath $here')
     $text = $text.Replace('Get-Content "$log.err" | Add-Content $log','Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log')
-    if (!$text.Contains('$env:LARP_ARC_DETILE = ''1''') -or !$text.Contains('''arc-play.log''') -or !$text.Contains('community Arc A380')) {
+    if (!$text.Contains($arcEnv) -or !$text.Contains($logEnv) -or !$text.Contains($explicitConsole) -or
+        !$text.Contains('''arc-play.log''') -or !$text.Contains('community Arc A380')) {
         throw 'Could not prepare the Arc launcher from the verified stock version.'
     }
     $errors = $null

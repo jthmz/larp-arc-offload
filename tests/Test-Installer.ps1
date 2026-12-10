@@ -43,6 +43,47 @@ function Assert-RuntimeAssets([string]$Bin) {
     }
 }
 
+function Assert-LaunchModes {
+    # Exercise the generated script through its process handoff without starting a game.
+    $probe = Join-Path $scratch 'Launch [probe]'
+    $probeBin = Join-Path $probe 'bin-arc'
+    [void][IO.Directory]::CreateDirectory($probeBin)
+    $probeLauncher = Join-Path $probeBin 'launch.ps1'
+    [IO.File]::Copy((Join-Path $sideBin 'launch.ps1'), $probeLauncher)
+    [IO.File]::WriteAllText((Join-Path $probe 'game-dir.txt'), $probe)
+    [IO.File]::WriteAllText((Join-Path $probe 'game_scarlett_master.exe'), '')
+    $harness = Join-Path $scratch 'process-handoff.ps1'
+    [IO.File]::WriteAllText($harness, @'
+param([string]$Launcher, [switch]$SeriesS)
+$ErrorActionPreference = 'Stop'
+$env:LARP_LOG = 'error'
+$env:RUST_LOG = 'warn'
+function Start-Process {
+    param($FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$PassThru, $RedirectStandardOutput, $RedirectStandardError)
+    $captured = @{ arguments = $ArgumentList; logging = $env:LARP_LOG; arc = $env:LARP_ARC_DETILE; executable = $FilePath }
+    [IO.File]::WriteAllText($RedirectStandardOutput, ($captured | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText($RedirectStandardError, '')
+    $finished = [pscustomobject]@{ Handle = 0; ExitCode = 0 }
+    $finished | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+    return $finished
+}
+& $Launcher -SeriesS:$SeriesS
+'@)
+    foreach ($console in 'series-x','series-s') {
+        $switches = @()
+        if ($console -eq 'series-s') { $switches += '-SeriesS' }
+        $diagnostics = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $harness $probeLauncher @switches 2>&1 | Out-String
+        Assert-That ($LASTEXITCODE -eq 0) "Launcher probe failed for $console. $diagnostics"
+        $captured = [IO.File]::ReadAllText((Join-Path $probe 'logs\arc-play.log')) | ConvertFrom-Json
+        $arguments = @($captured.arguments)
+        $index = [array]::IndexOf($arguments, '--console')
+        Assert-That ($index -ge 0 -and $index -lt $arguments.Count - 1 -and $arguments[$index + 1] -eq $console) "Missing explicit --console $console."
+        Assert-That (@($arguments | Where-Object { $_ -eq '--console' }).Count -eq 1) 'Launcher passed multiple console selectors.'
+        Assert-That ($captured.logging -eq 'info' -and $captured.arc -eq '1') "Unexpected logging or Arc configuration for $console."
+        Assert-That ($captured.executable -eq (Join-Path $probeBin 'larp.exe')) 'Launcher selected a different executable.'
+    }
+}
+
 function Assert-Stock {
     foreach ($item in $expected.GetEnumerator()) {
         Assert-That ((Get-Hash (Join-Path $stockBin $item.Key)) -eq $item.Value) "Upstream $($item.Key) was modified."
@@ -124,6 +165,7 @@ try {
     Invoke-Package 'Install.ps1' $root $true
     Assert-Stock
     Assert-RuntimeAssets $sideBin
+    Assert-LaunchModes
     Assert-That (Test-Path -LiteralPath $launcher -PathType Leaf) 'The Arc shortcut was not installed.'
     Assert-That (Test-Path -LiteralPath (Join-Path $sideBin '.larp-arc-install.json') -PathType Leaf) 'Missing installation manifest.'
     $installedHash = Get-Hash $sideExe
@@ -161,7 +203,7 @@ try {
         Assert-That (-not [IO.File]::Exists((Join-Path $sideBin $relative))) "Uninstall left the installed runtime asset $relative."
     }
     Assert-Stock
-    'Passed installer payload, nested runtime copy/removal, conflict, version, repeat-install, repeat-uninstall, and preservation checks.'
+    'Passed Series X/S launcher handoff and logging, payload, nested runtime copy/removal, conflict, version, repeat-install, repeat-uninstall, and preservation checks.'
 }
 finally {
     # Only the private fixture created above can be removed here.

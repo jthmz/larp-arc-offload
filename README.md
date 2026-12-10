@@ -4,7 +4,7 @@ An experimental Windows add-on for players who render with an NVIDIA GPU and hav
 
 ## Install and play
 
-1. Download **larp-arc-offload-v0.1.0-windows-x64.zip** and extract the entire archive to a folder. The release ZIP includes the patched executable. [Community releases](https://github.com/jthmz/larp-arc-offload/releases)
+1. Download **larp-arc-offload-v0.1.1-windows-x64.zip** and extract the entire archive to a folder. The release ZIP includes the patched executable. [Community releases](https://github.com/jthmz/larp-arc-offload/releases)
 2. **First-time Larp install:** open **New-Setup.cmd** and choose your own game folder. Setup downloads the official 127 MiB Windows NVIDIA package from LarpCity, checks its published SHA-256, and installs it with the Arc add-on in `%LOCALAPPDATA%\LarpCity-Arc`. Then use step 4. [Supported upstream release](https://github.com/larpcity/larp/releases/tag/v1.3.0)
 3. **Existing Larp v1.3.0 Windows NVIDIA install:** open **Play.cmd**. On first use it installs the patch beside your current build and starts Series X. For setup only, use **Install.cmd**. You can also specify the Larp folder from PowerShell with `./Install.ps1 -LarpRoot 'D:\Games\Larp'`. The installer verifies the stock executable and launcher.
 4. On later runs, use **series-x-arc.cmd** in the Larp folder. The installed launcher reads the same game location, saves and options as the regular launcher. To switch back, start **series-x.cmd**. To remove the add-on, run **Uninstall.cmd** in the extracted release folder.

@@ -61,7 +61,7 @@ foreach ($name in $files) {
     }
 }
 $dest = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).FullName
-$out = Join-Path $dest 'larp-arc-offload-v0.1.0-windows-x64.zip'
+$out = Join-Path $dest 'larp-arc-offload-v0.1.1-windows-x64.zip'
 $id = [Guid]::NewGuid().ToString('N')
 $part = Join-Path $dest "$id.zip.tmp"
 $generatedSource = $null
