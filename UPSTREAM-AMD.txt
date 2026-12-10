@@ -1,0 +1,3 @@
+Repository=https://github.com/larpcity/larp.git
+Commit=5abf5e339654a07935ed4b27d3a696c1d3f61f0c
+Patch=patches/arc-offload.patch

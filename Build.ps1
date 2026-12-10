@@ -1,14 +1,24 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([switch]$PrepareOnly)
+param(
+    [ValidateSet('NVIDIA', 'AMD')][string]$Edition = 'NVIDIA',
+    [switch]$PrepareOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $base = Join-Path $PSScriptRoot '.build'
-$pin = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'UPSTREAM.txt') -Raw | ConvertFrom-StringData
-if ($pin.Commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid upstream commit in UPSTREAM.txt.' }
+$pinFile = 'UPSTREAM.txt'
+if ($Edition -eq 'AMD') {
+    $base = Join-Path $base 'amd'
+    $pinFile = 'UPSTREAM-AMD.txt'
+}
+$pin = Get-Content -LiteralPath (Join-Path $PSScriptRoot $pinFile) -Raw | ConvertFrom-StringData
+if ($pin.Commit -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid upstream commit in $pinFile." }
 $patch = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $pin.Patch)).FullName
 $patchHash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant()
-$source = Join-Path $base "source/$patchHash"
+# Keep the checkout path short for Windows tools. The complete expected Git
+# tree is independently verified on every run, including when reusing a path.
+$source = Join-Path $base ("source/" + $patchHash.Substring(0,16))
 $target = Join-Path $base 'target'
 
 function Invoke-SourceGit([string[]]$Arguments) {
@@ -70,6 +80,7 @@ if (!(Test-Path -LiteralPath (Join-Path $source '.git') -PathType Container)) {
     if (Get-ChildItem -LiteralPath $source -Force) { throw "Build directory already contains files: $source" }
     Invoke-SourceGit @('init', '--quiet')
     Invoke-SourceGit @('config', 'core.autocrlf', 'false')
+    Invoke-SourceGit @('config', 'core.longpaths', 'true')
 }
 & git.exe -C $source rev-parse --verify --quiet "$($pin.Commit)^{commit}" | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -128,7 +139,7 @@ try {
     & cargo.exe build --locked --release -p larp --target-dir $target
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)." }
     $exe = Get-Item -LiteralPath (Join-Path $target 'release/larp.exe')
-    Write-Host "Built $($exe.FullName)"
+    Write-Host "Built ${Edition}: $($exe.FullName)"
 } finally {
     $env:DXC = $previousDxc
     $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags
