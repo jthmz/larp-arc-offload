@@ -1602,7 +1602,7 @@ index 00676d0809021dcddbdaadd8af5a2866c634d32e..5f737e86acfc5dc5e0f1ae92456ce92a
      let index = pending.iter().position(|(key, _)| *key == list)?;
      Some(pending.remove(index).1)
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index b2e423fad95408d04e5b22d9bf5b103ba8e10c05..217dc44f8e412331778bcc4397703c1c018ae917 100644
+index b2e423fad95408d04e5b22d9bf5b103ba8e10c05..28222c9a6db242bf272e2952f31b0f70ac24abb0 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -3286,6 +3286,7 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
@@ -1621,7 +1621,19 @@ index b2e423fad95408d04e5b22d9bf5b103ba8e10c05..217dc44f8e412331778bcc4397703c1c
          crate::cardzones::frame();
          let elapsed = now.saturating_duration_since(self.since);
          if elapsed < std::time::Duration::from_secs(1) {
-@@ -18481,7 +18483,7 @@ fn handle_presenter_window_proc(
+@@ -17632,6 +17634,11 @@ fn title_window() -> Option<HWND> {
+ /// The window the swap chain shows the picture in; 0 before there is one.
+ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
++/// HWND currently displaying the title. No window has been selected before the first present.
++pub fn presentation_window() -> Option<std::num::NonZeroUsize> {
++    std::num::NonZeroUsize::new(SHOWN_IN.load(Ordering::Acquire))
++}
++
+ /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+@@ -18481,7 +18488,7 @@ fn handle_presenter_window_proc(
      if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
          return true;
      }
@@ -1631,7 +1643,7 @@ index b2e423fad95408d04e5b22d9bf5b103ba8e10c05..217dc44f8e412331778bcc4397703c1c
      }
      dispatch_presenter_message(hwnd, message, wparam, lparam)
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 3ddd490a269f07210db71e6b820b7c36708e0b7a..478311b83208a3ed58cd2e3b2e134270b863f2b1 100644
+index 3ddd490a269f07210db71e6b820b7c36708e0b7a..889b1232ea89d0e5080c1f986c2eafc504f0cf03 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
 @@ -20,6 +20,10 @@ pub mod framewaits;
@@ -1645,6 +1657,15 @@ index 3ddd490a269f07210db71e6b820b7c36708e0b7a..478311b83208a3ed58cd2e3b2e134270
  mod askwhy;
  mod texheap;
  mod barriers;
+@@ -141,7 +145,7 @@ mod writers;
+ 
+ pub use host::{
+     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
++    on_failure, on_frame_thread, on_presenter_message, on_report, presentation_window, set_borderless,
+ };
+ pub use output_mode::{set_default_present_cap, set_present_size};
+ pub use hostmem::title_wc_heap;
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
 index 34a7edc74895c34501819bbd52b9bbf8ae42dee5..3ebea293ecb1ddf385dad2c81ff7e39b3034f365 100644
 --- a/crates/larp-gpu/src/mips.rs
@@ -2072,10 +2093,70 @@ index 1d222b25575b4368ec322905a8f2117955c9d07d..7dadecb3fcc6f47a1425160e8d524814
      stats::call(stats::Call::Current, hub.index(device));
      let mut state = hub.state();
 diff --git a/crates/larp-hle/src/modules/lifecycle.rs b/crates/larp-hle/src/modules/lifecycle.rs
-index 169a7301db98836f97ef69d214f732e662c46a52..2a94a150b6b0b8bb42c4f11818246ebe4e99ebf2 100644
+index 169a7301db98836f97ef69d214f732e662c46a52..ce9efa4d84bc2a845a7e6bfbd0afaed226a4d0ac 100644
 --- a/crates/larp-hle/src/modules/lifecycle.rs
 +++ b/crates/larp-hle/src/modules/lifecycle.rs
-@@ -339,7 +339,7 @@ extern "system" fn window_proc(
+@@ -244,7 +244,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
+ fn hook(hwnd: HWND) {
+     #[cfg(windows)]
+     {
+-        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
++        larp_gpu::on_presenter_message(Some(presenter_message));
+     }
+     if hwnd.is_null() {
+         return;
+@@ -309,16 +309,46 @@ fn detach_ime(hwnd: HWND) {
+     }
+ }
+ 
++/// Accept a direct close (including Process.CloseMainWindow) or the system menu's close.
++/// Destruction messages are also sent during normal swap-chain window replacement.
++fn begin_window_close(hwnd: HWND, message: u32, wparam: WPARAM) -> bool {
++    if message != wm::WM_CLOSE
++        && !(message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
++    {
++        return false;
++    }
++    if !visible_game_window(hwnd, larp_gpu::presentation_window()) {
++        return false;
++    }
++    end_title("game window close requested", Box::new(|| {}));
++    true
++}
++
++fn visible_game_window(hwnd: HWND, shown: Option<std::num::NonZeroUsize>) -> bool {
++    if hwnd.is_null() || shown.is_some_and(|active| active.get() != hwnd as usize) {
++        return false;
++    }
++    // A close before the first present can still target the main title window.
++    // SAFETY: these Win32 queries only inspect the window receiving this message.
++    unsafe {
++        wm::IsWindowVisible(hwnd) != 0
++            && wm::GetAncestor(hwnd, wm::GA_ROOTOWNER) == hwnd
++            && wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE) & wm::WS_EX_TOOLWINDOW as isize == 0
++    }
++}
++
++pub(crate) fn presenter_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
++    begin_window_close(hwnd, message, wparam)
++        || super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
++}
++
+ extern "system" fn window_proc(
+     hwnd: HWND,
+     message: u32,
+     wparam: WPARAM,
+     lparam: LPARAM,
+ ) -> LRESULT {
+-    // A user close (close button, Alt+F4, window or taskbar menu); a
+-    // console title never sees one, nor a WM_CLOSE from it.
+-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+-        end_title("window closed", Box::new(|| {}));
++    if begin_window_close(hwnd, message, wparam) {
+         return 0;
+     }
+     // Alt or F10 puts a window into menu mode: the system runs a modal menu
+@@ -339,7 +369,7 @@ extern "system" fn window_proc(
      if message == wm::WM_SETFOCUS {
          detach_ime(hwnd);
      }
@@ -2084,6 +2165,98 @@ index 169a7301db98836f97ef69d214f732e662c46a52..2a94a150b6b0b8bb42c4f11818246ebe
          return 0;
      }
      if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+@@ -498,6 +528,76 @@ mod wndproc_tests {
+     static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+     static CUSTOM_COUNT: AtomicUsize = AtomicUsize::new(0);
+ 
++    #[test]
++    fn title_and_presenter_close_run_suspend_callbacks() {
++        use std::process::Command;
++        const CHILD: &str = "LARP_TEST_CLOSE_SOURCE";
++        let Ok(source) = std::env::var(CHILD) else {
++            // end_title terminates its own process. Exercise the real shutdown path
++            // in fresh test processes and check that both callbacks actually ran.
++            for mode in ["title-wm", "title-sc", "presenter-wm", "presenter-sc"] {
++                let result = Command::new(std::env::current_exe().unwrap())
++                    .args(["--exact", "modules::lifecycle::wndproc_tests::title_and_presenter_close_run_suspend_callbacks", "--nocapture"])
++                    .env(CHILD, mode)
++                    .output()
++                    .unwrap();
++                let output = String::from_utf8_lossy(&result.stdout);
++                assert!(result.status.success(), "{mode}: {output} {}", String::from_utf8_lossy(&result.stderr));
++                let (before, after) = output.split_once("close-test: constrained").expect("missing constraint");
++                assert!(before.contains("close-test: requesting") && after.contains("close-test: suspended"), "{mode}: {output}");
++            }
++            return;
++        };
++        extern "system" fn constrained(_: u8, _: *mut c_void) { println!("close-test: constrained"); }
++        extern "system" fn suspended(_: u8, _: *mut c_void) { println!("close-test: suspended"); }
++
++        // A real, nonactivating, offscreen top-level window, first tested while hidden.
++        // SAFETY: use the system STATIC class; all test windows live on this thread.
++        let make = |parent, style, ex_style| unsafe {
++            wm::CreateWindowExW(ex_style, w!("STATIC"), w!("close regression"), style,
++                -30_000, -30_000, 16, 16, parent, std::ptr::null_mut(),
++                std::ptr::null_mut(), std::ptr::null())
++        };
++        let hwnd = make(std::ptr::null_mut(), wm::WS_POPUP, wm::WS_EX_NOACTIVATE);
++        assert!(!hwnd.is_null());
++        assert!(!begin_window_close(hwnd, wm::WM_CLOSE, 0));
++        // SAFETY: the live window is owned by the current thread; it stays offscreen.
++        unsafe { wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE) };
++        let child = make(hwnd, wm::WS_CHILD | wm::WS_VISIBLE, 0);
++        let owned = make(hwnd, wm::WS_POPUP | wm::WS_VISIBLE, wm::WS_EX_NOACTIVATE);
++        let tool = make(std::ptr::null_mut(), wm::WS_POPUP | wm::WS_VISIBLE, wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE);
++        // A previous presenter can still have a live HWND during a transition.
++        assert!(!visible_game_window(hwnd, std::num::NonZeroUsize::new(tool as usize)));
++        assert!(visible_game_window(hwnd, std::num::NonZeroUsize::new(hwnd as usize)));
++        for other in [child, owned, tool] {
++            assert!(!other.is_null());
++            assert!(!begin_window_close(other, wm::WM_CLOSE, 0));
++            // SAFETY: each window was created above and belongs to this thread.
++            unsafe { wm::DestroyWindow(other) };
++        }
++        assert!(!begin_window_close(hwnd, wm::WM_DESTROY, 0));
++        assert!(!begin_window_close(hwnd, wm::WM_NCDESTROY, 0));
++        assert!(!begin_window_close(hwnd, wm::WM_SYSCOMMAND, wm::SC_RESTORE as usize));
++
++        let mut token = 0;
++        assert_eq!(RegisterAppConstrainedChangeNotification(Some(constrained), std::ptr::null_mut(), &mut token), 0);
++        assert_eq!(RegisterAppStateChangeNotification(Some(suspended), std::ptr::null_mut(), &mut token), 0);
++        let (message, wparam) = if source.ends_with("-sc") { (wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1) } else { (wm::WM_CLOSE, 0) };
++        println!("close-test: requesting {source}");
++        if source.starts_with("title-") {
++            hook(hwnd);
++            // SAFETY: dispatch synchronously to the real subclass on our own window.
++            unsafe { wm::SendMessageW(hwnd, message, wparam, 0) };
++        } else {
++            // The GPU presenter has its own procedure, independently tested to call
++            // dispatch_presenter_message. It must work without a hooked title window.
++            hook(std::ptr::null_mut());
++            assert!(larp_gpu::dispatch_presenter_message(hwnd, message, wparam, 0));
++        }
++        std::thread::sleep(SUSPEND_DEADLINE + Duration::from_secs(2));
++        panic!("The close request returned without ending the isolated process");
++    }
++
+     extern "system" fn ansi_title_proc(
+         hwnd: HWND,
+         message: u32,
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 4cd2de87b08c4e5d9ee3564640ea5ec0690a3064..5b4c54abd141776b42478bcc6b8824712b0d78d3 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -739,9 +739,7 @@ pub fn load(path: PathBuf) {
+     larp_gpu::on_alt_enter(alt_enter_switched);
+     #[cfg(windows)]
+     {
+-        larp_gpu::on_presenter_message(Some(
+-            crate::modules::gameinput::mouse::handle_window_message,
+-        ));
++        larp_gpu::on_presenter_message(Some(crate::modules::lifecycle::presenter_message));
+     }
+ }
+ 
 diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
 index 6eef4258118874382cf00c008a6109d060f11b11..65d8d91357c3579d69895bf1bbc5cbe64eb02e5f 100644
 --- a/crates/larp-hle/src/vehicle.rs
