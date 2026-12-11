@@ -15,21 +15,29 @@ try {
     if ($launcher.Split(@($display),[StringSplitOptions]::None).Length -ne 2) {throw 'Expected a single launcher display call.'}
     $assertSelection = @'
         if ($cards.Count -ne 2 -or $ui.Mode.SelectedItem -ne $expectedMode) {throw "Expected $expectedMode with two adapters"}
+        if ($ui.Edition.SelectedItem -ne 'NVIDIA') {throw 'Expected the NVIDIA runtime package'}
+        foreach ($card in $inventory) {
+            if (!$ui.Cards.Text.Contains($card.Name)) {throw "Missing adapter $($card.Name) in the launcher"}
+        }
         if ($ui.Textures.IsEnabled -ne ($expectedMode -eq 'Secondary GPU')) {throw 'Texture choices do not match the mode'}
         if ((@(Get-PlayOptions) -contains '-SingleGpu') -ne ($expectedMode -eq 'Single GPU')) {throw 'Wrong game launch arguments'}
 '@
     $copy = Join-Path $fixture 'JoeDash.ps1'
     [IO.File]::WriteAllText($copy,$launcher.Replace($display,$assertSelection))
-    function Get-CimInstance {
-        @([pscustomobject]@{Name='Render';PNPDeviceID='PCI\VEN_10DE';ConfigManagerErrorCode=0},
-          [pscustomobject]@{Name='Secondary';PNPDeviceID='PCI\VEN_8086';ConfigManagerErrorCode=0})
+    function Get-CimInstance { $inventory }
+    $render = [pscustomobject]@{Name='NVIDIA GeForce RTX 3080';PNPDeviceID='PCI\VEN_10DE&DEV_2206';ConfigManagerErrorCode=0}
+    $turing = [pscustomobject]@{Name='NVIDIA GeForce RTX 2080';PNPDeviceID='PCI\VEN_10DE&DEV_1E87';ConfigManagerErrorCode=0}
+    $arc = [pscustomobject]@{Name='Intel Arc A380';PNPDeviceID='PCI\VEN_8086&DEV_56A5';ConfigManagerErrorCode=0}
+    $prefsFile = Join-Path $preferences 'preferences.json'
+    foreach ($inventory in @(@($render,$arc), @($render,$turing), @($turing,$render))) {
+        [IO.File]::Delete($prefsFile)
+        $expectedMode = 'Single GPU'
+        & $copy -LarpRoot (Join-Path $fixture 'Larp')
+        $expectedMode = 'Secondary GPU'
+        [IO.File]::WriteAllText($prefsFile,'{"Mode":"Secondary GPU"}')
+        & $copy -LarpRoot (Join-Path $fixture 'Larp')
     }
-    $expectedMode = 'Single GPU'
-    & $copy -LarpRoot (Join-Path $fixture 'Larp')
-    $expectedMode = 'Secondary GPU'
-    [IO.File]::WriteAllText((Join-Path $preferences 'preferences.json'),'{"Mode":"Secondary GPU"}')
-    & $copy -LarpRoot (Join-Path $fixture 'Larp')
-    'Fresh two-adapter and saved Secondary GPU choices passed.'
+    'Verified the launcher with NVIDIA/Intel and both orders of the 3080/2080 pair.'
 } finally {
     $env:LOCALAPPDATA = $originalAppData
     if ([IO.Path]::GetDirectoryName($fixture) -eq $tempRoot.TrimEnd('\') -and

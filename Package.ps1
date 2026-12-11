@@ -114,6 +114,7 @@ $files = @(
     'README.md', 'LICENSE', 'UPSTREAM.txt', 'UPSTREAM-AMD.txt', 'Build.ps1', 'Package.ps1', 'patches/arc-offload.patch',
     'Install.cmd', 'Install.ps1', 'Play.cmd', 'Play.ps1', 'Uninstall.cmd', 'Uninstall.ps1',
     'ArcPackage.ps1', 'New-Setup.ps1', 'New-Setup.cmd', 'Compare-Logs.ps1', 'Measure-DisplayCadence.ps1',
+    'Test-GpuPair.ps1', 'tests/Test-GpuPairLog.ps1', 'tests/Test-FirstRunGpuMode.ps1',
     'tests/Test-Installer.ps1', 'tests/Test-Upgrade.ps1', 'tests/Test-Preview3Upgrade.ps1'
 )
 foreach ($name in $files) {

@@ -64,6 +64,20 @@ For a finished PresentMon 2.6.1 CSV, `Measure-DisplayCadence.ps1` reads the visi
 
 ## Compatibility and evidence
 
+### RTX 3080 with an RTX 2080
+
+Choose the **NVIDIA** package and start with **Single GPU**. Press **F2** in the game and check that the RTX 3080 renders. Joe Dash follows the Windows high-performance adapter order, which can vary between PCs. Both GPUs support DLSS Super Resolution. Leave native DLSS Frame Generation off on this pair. [NVIDIA feature support](https://www.nvidia.com/en-us/geforce/technologies/dlss/)
+
+To try the RTX 2080, select **Secondary GPU** and **Standard** textures. The worker identifies the render adapter by its Windows device ID for this session (DXGI LUID), so two cards from NVIDIA can serve distinct roles. The dashboard names the worker after it passes a CPU reference check. A completed transfer confirms it prepared a game texture. Use the following check with a live `.err` or a finished `.log` and the full model names shown by the game. [Download the GPU pair check](https://github.com/jthmz/larp-arc-offload/blob/main/Test-GpuPair.ps1)
+
+```powershell
+.\Test-GpuPair.ps1 -LogPath 'C:\path\to\Larp\logs\joe-dash-play.log.err' -RenderGpu 'NVIDIA GeForce RTX 3080' -TextureGpu 'NVIDIA GeForce RTX 2080'
+```
+
+The launcher has been tested with simulated inventories listing these two models in either order. A physical playtest of this exact pair is still open. For a performance comparison, warm the same save and drive the same route on the 3080 alone and with the 2080 helping. Keep the mode with fewer long frame intervals across repeat passes. [Frame-time comparison](benchmarks/matched-frame-pacing.md)
+
+### Hardware measurements
+
 A stationary 1440p storefront test on the RTX 4070 measured 49.77 visible changes/s with fixed 2× frame generation and 62.35 with fixed 3×. Larp rendered 25.54 and 24.39 application FPS respectively. The report also documents a Follow game sample and a five-minute stutter trace. [Frame pacing measurements](https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/rtx4070-storefront-frame-pacing.md)
 
 A Series X session at 2560×1440 with DLSS Balanced used an RTX 4070 to render and an Intel Arc A380 to prepare textures. With `-MoreTextures`, the first ten transfer summaries recorded 2,646 completed jobs and 696 MiB of texture output over 158 seconds. The first 64 KiB job took 0.388 ms. The earlier A380-only build and this build had similar application FPS in the sampled scenes. The scenes had different draw counts, so the comparison cannot establish a frame-rate or stutter improvement.
