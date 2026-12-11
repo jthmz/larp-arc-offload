@@ -114,6 +114,7 @@ function Read-Run([string]$Name) {
     $run['Windows with interval data'] = $paired.Count
     if ($paired.Count) {
         $run["Windows with a gap >= $HitchThresholdMs ms"] = @($paired | Where-Object { $_.Longest -ge $HitchThresholdMs }).Count
+        $run['Worst single interval (ms)'] = ($paired | Measure-Object Longest -Maximum).Maximum
     }
     $timed = @($rows | Where-Object { $_.Seconds -gt 0 })
     if ($timed.Count) {
@@ -128,7 +129,6 @@ function Read-Run([string]$Name) {
     if ($busyRows.Count -ge 2) { $run['Median card busy (%)'] = Get-Median $busyRows.Busy }
     if ($paired.Count -ge 2) {
         $run['Median of window p99 intervals (ms)'] = Get-Median $paired.P99
-        $run['Worst single interval (ms)'] = ($paired | Measure-Object Longest -Maximum).Maximum
     }
     return $run
 }

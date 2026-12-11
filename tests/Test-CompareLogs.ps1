@@ -26,6 +26,9 @@ try {
     if ($results['Timed coverage (s)'].Baseline -ne 15 -or $results['App FPS over timed coverage'].Baseline -ne 23.33) {throw 'FPS must use total frames over verified time and omit incomplete windows.'}
     $custom = & $compare -Baseline $main -Candidate $partial -HitchThresholdMs 151 -AsObject | Where-Object Metric -eq 'Windows with a gap >= 151 ms'
     if ($null -eq $custom -or $custom.Baseline -ne 0) {throw 'A valid zero-hitch result is missing.'}
+    [IO.File]::WriteAllLines($partial,[string[]]@(FrameWindow '05' 150 30 5000 103))
+    $single = & $compare -Baseline $main -Candidate $partial -AsObject | Where-Object Metric -eq 'Worst single interval (ms)'
+    if ($single.Candidate -ne 103) {throw 'A single measured interval should report its worst gap.'}
     'Passed deduplication, draw filter, threshold boundary, missing data, and weighted frame coverage.'
 } finally {
     foreach ($file in @($main, ($main+'.err'), $partial)) { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } }
