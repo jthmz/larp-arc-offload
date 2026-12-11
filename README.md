@@ -16,11 +16,11 @@ The GPU dashboard shows the busiest Windows engine for this game on each adapter
 
 The default fresh install location is `%LOCALAPPDATA%\LarpCity-JoeDash`. Existing installations get a separate `bin-joe-dash` folder and `series-x-joe-dash.cmd`. Your original `series-x.cmd` starts stock Larp. **Uninstall.cmd** removes the Joe Dash game integration.
 
-To update a verified preview 2 installation in place, close the game, open the new Joe Dash launcher, and click **Play**. Setup checks the existing executable, launcher, and runtime DLLs, replaces the executable, and records its new hash. Your saves, mod profiles, and game settings stay in place. If Windows interrupts the update, open the new launcher and click **Play** again.
+To update from preview.2 or preview.3, close the game, open the preview.4 **JoeDash-Setup.exe**, and click **Play** with your existing Larp folder selected. Preview.4 reuses an unmodified preview.3 integration. For a verified preview.2 installation, setup checks the executable, launcher and runtime DLLs, then replaces the executable and records its new hash. Your saves, mod profiles and game settings stay in place. If Windows interrupts that update, reopen the new launcher and click **Play** again. [Joe Dash releases](https://github.com/jthmz/larp-arc-offload/releases)
 
 For a different earlier build, use that preview's **Uninstall.cmd** first. If its uninstaller preserves edited files in `bin-joe-dash`, move that folder aside and keep it for reference.
 
-The preview 3 source routes a close request on either the title window or Larp's display window through the usual suspend and shutdown sequence. The game log records `game window close requested`. Four isolated Windows processes verified the shutdown callbacks and clean exit. The preview 3 installer is a local candidate pending a live-title close and save-reopen check.
+Preview.4 uses the same game binaries as preview.3. Two live Windows close requests on the NVIDIA edition reached the title's suspend sequence and exited with code 0. Between closes, gameplay resumed at the same nighttime storefront from a copied checkpoint whose three file hashes matched the original. [Preview.3 release and verification](https://github.com/jthmz/larp-arc-offload/releases/tag/v0.3.0-preview.3)
 
 For command-line launches, use `Play.cmd -SingleGpu -Dashboard` or `Play.cmd -MoreTextures -Dashboard -Resolution 1440p -DisplayMode borderless -FpsPanel mini`. These switches apply to that launch. Fresh setup supports the official NVIDIA and AMD render editions. Other secondary adapters must pass the runtime check on the player's PC.
 
@@ -82,8 +82,8 @@ Use an x64 Visual Studio developer shell with Git, Rust **1.98.1** for `x86_64-p
 .\Build.ps1 -Edition NVIDIA
 .\Build.ps1 -Edition AMD
 .\Package.ps1
-$zip = Get-Item .\dist\JoeDash-v0.3.0-preview.3-windows-x64.zip
-.\Build-JoeDashSetup.ps1 -Archive $zip.FullName -ExpectedSha256 (Get-FileHash $zip.FullName).Hash -Version '0.3.0-preview.3' -OutputFile .\dist\JoeDash-Setup.exe
+$zip = Get-Item .\dist\JoeDash-v0.3.0-preview.4-windows-x64.zip
+.\Build-JoeDashSetup.ps1 -Archive $zip.FullName -ExpectedSha256 (Get-FileHash $zip.FullName).Hash -Version '0.3.0-preview.4' -OutputFile .\dist\JoeDash-Setup.exe
 ```
 
 From a patched source checkout with two compatible D3D12 hardware adapters, run the device parity test.

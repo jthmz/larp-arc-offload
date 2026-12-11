@@ -113,7 +113,8 @@ $files = @(
     'benchmarks/rtx4070-a380-gen3x1.csv',
     'README.md', 'LICENSE', 'UPSTREAM.txt', 'UPSTREAM-AMD.txt', 'Build.ps1', 'Package.ps1', 'patches/arc-offload.patch',
     'Install.cmd', 'Install.ps1', 'Play.cmd', 'Play.ps1', 'Uninstall.cmd', 'Uninstall.ps1',
-    'ArcPackage.ps1', 'New-Setup.ps1', 'New-Setup.cmd', 'Compare-Logs.ps1', 'Measure-DisplayCadence.ps1', 'tests/Test-Installer.ps1', 'tests/Test-Upgrade.ps1'
+    'ArcPackage.ps1', 'New-Setup.ps1', 'New-Setup.cmd', 'Compare-Logs.ps1', 'Measure-DisplayCadence.ps1',
+    'tests/Test-Installer.ps1', 'tests/Test-Upgrade.ps1', 'tests/Test-Preview3Upgrade.ps1'
 )
 foreach ($name in $files) {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {
@@ -121,7 +122,7 @@ foreach ($name in $files) {
     }
 }
 $dest = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).FullName
-$out = Join-Path $dest 'JoeDash-v0.3.0-preview.3-windows-x64.zip'
+$out = Join-Path $dest 'JoeDash-v0.3.0-preview.4-windows-x64.zip'
 $id = [Guid]::NewGuid().ToString('N')
 $part = Join-Path $dest "$id.zip.tmp"
 $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
