@@ -71,7 +71,7 @@ function Update-Form {
         else { 'First setup downloads the official Larp runtime. Select your own game folder when prompted.' }
     $ui.Go.Content = if ($known -and [IO.File]::Exists([IO.Path]::Combine($path,'bin-joe-dash','larp.exe'))) { 'Play' } else { 'Install and play' }
     $ui.Textures.IsEnabled = $ui.Mode.SelectedIndex -eq 1
-    $ui.ModeHint.Text = if (!$ui.Textures.IsEnabled) { 'One GPU renders the game. The CPU prepares streamed textures.' }
+    $ui.ModeHint.Text = if (!$ui.Textures.IsEnabled) { 'The CPU prepares streamed textures. Choose Secondary GPU to try preparing them on a second card.' }
         elseif ($ui.Textures.SelectedIndex -eq 2) { 'Experimental packed textures add PCIe traffic. This mode was slower on the tested Arc A380.' }
         else { 'The render GPU draws the game. A verified second GPU prepares eligible textures as they stream in.' }
 }
@@ -125,7 +125,7 @@ $hasAmd = @($vendors -match 'VEN_1002').Count -gt 0
 $hasNvidia = @($vendors -match 'VEN_10DE').Count -gt 0
 $defaultEdition = if ($hasAmd -eq $hasNvidia) { -1 } elseif ($hasAmd) { 1 } else { 0 }
 Add-Choices $ui.Edition @('NVIDIA','AMD') $saved.Edition $defaultEdition
-Add-Choices $ui.Mode @('Single GPU','Secondary GPU') $saved.Mode ([int]($cards.Count -gt 1))
+Add-Choices $ui.Mode @('Single GPU','Secondary GPU') $saved.Mode
 Add-Choices $ui.Textures @('Standard','Expanded','Packed (experimental)') $saved.Textures
 Add-Choices $ui.ConsoleChoice @('Series X','Series S') $saved.ConsoleChoice
 Add-Choices $ui.Resolution @('Game setting','720p','1080p','1440p','2160p') $saved.Resolution
@@ -137,6 +137,10 @@ $ui.Browse.Add_Click({ $picked = Pick-Folder 'Select the Larp installation conta
 $ui.RootPath.Add_TextChanged({ Update-Form })
 $ui.Mode.Add_SelectionChanged({ Update-Form })
 $ui.Textures.Add_SelectionChanged({ Update-Form })
+$form.FindName('TransferMeasurements').Add_Click({
+    try { Start-Process 'https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/rtx4070-a380-gen3x1.csv' }
+    catch { Show-Problem $_.Exception.Message }
+})
 $script:job = $null
 $ui.Go.Add_Click({
     try {
