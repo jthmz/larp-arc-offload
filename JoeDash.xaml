@@ -65,7 +65,7 @@
       <DockPanel>
         <Button x:Name="Go" DockPanel.Dock="Right" MinWidth="130" Padding="12,8" Margin="10,0,0,0"
                 Background="#71DFCB" Foreground="#11212C" BorderThickness="0" FontWeight="SemiBold"/>
-        <TextBlock x:Name="Status" Foreground="#C3D4DA" VerticalAlignment="Center" FontSize="13" Text="Ready"/>
+        <TextBlock x:Name="Status" Foreground="#C3D4DA" VerticalAlignment="Center" FontSize="13" TextWrapping="Wrap" Text="Ready"/>
       </DockPanel>
     </Border>
    </StackPanel>

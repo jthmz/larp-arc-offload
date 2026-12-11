@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param([string]$LarpRoot, [switch]$ValidateOnly)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'JoeDashStatus.ps1')
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName System.Windows.Forms
 $reader = [Xml.XmlReader]::Create((Join-Path $PSScriptRoot 'JoeDash.xaml'))
@@ -91,8 +92,13 @@ function Start-Stage([string]$Stage,[string]$Script,[string[]]$Options) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $stageStartUtc = [DateTime]::UtcNow
     $p = [Diagnostics.Process]::Start($info)
     $script:job = @{stage=$Stage; process=$p; stdout=$p.StandardOutput.ReadToEndAsync(); stderr=$p.StandardError.ReadToEndAsync()}
+    if ($Stage -eq 'play') {
+        $script:job.gameExe = [IO.Path]::Combine($Options[1],'bin-joe-dash','larp.exe')
+        $script:job.startUtc = $stageStartUtc
+    }
     $ui.Go.IsEnabled = $false
     $ui.Status.Text = if ($Stage -eq 'setup') { 'Downloading and verifying the runtime...' } else { 'Starting Larp...' }
 }
@@ -167,7 +173,7 @@ $timer.Add_Tick({
     if (!$script:job) { return }
     $p = $script:job.process
     if (!$p.HasExited) {
-        if ($script:job.stage -eq 'play' -and (Get-Process -Name larp -ErrorAction SilentlyContinue)) { $ui.Status.Text = 'Larp is running' }
+        if ($script:job.stage -eq 'play') { $ui.Status.Text = Get-JoeDashPlayStatus $script:job.gameExe $script:job.startUtc }
         return
     }
     try {

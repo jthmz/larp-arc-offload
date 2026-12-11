@@ -10,6 +10,8 @@ A Windows launcher and in-game GPU dashboard for LarpCity v1.3.0, created from J
 3. Click **Install and play**. Joe Dash recognizes existing Larp installations. For a first installation, select your render GPU's package and your own game folder when prompted. Setup downloads and checks the matching official runtime. [Supported upstream release](https://github.com/larpcity/larp/releases/tag/v1.3.0)
 4. Press **F2** for GPU status, **F9** for the FPS panel, and **F10** for Larp's graphics settings. Start Joe Dash again to change modes.
 
+When an installed external MFG Unlocker reports an active connection to this game, Joe Dash shows the applied mode and multiplier, the frame count in the plugin’s last output query, and the **Backspace** menu shortcut. The count comes from the plugin’s latest query. Use a frame-time measurement to check display cadence.
+
 The GPU dashboard shows the busiest Windows engine for this game on each adapter, the PCIe generation and lane width reported by each Windows device endpoint, and completed game texture transfers. A dash means the reading is unavailable. The maximum frame gap covers the last dashboard refresh interval.
 
 The default fresh install location is `%LOCALAPPDATA%\LarpCity-JoeDash`. Existing installations get a separate `bin-joe-dash` folder and `series-x-joe-dash.cmd`. Your original `series-x.cmd` starts stock Larp. **Uninstall.cmd** removes the Joe Dash game integration.

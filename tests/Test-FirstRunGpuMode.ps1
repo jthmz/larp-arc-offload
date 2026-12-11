@@ -9,6 +9,7 @@ try {
     $env:LOCALAPPDATA = $fixture
     $preferences = [IO.Directory]::CreateDirectory((Join-Path $fixture 'JoeDash')).FullName
     Copy-Item -LiteralPath (Join-Path $source 'JoeDash.xaml') -Destination $fixture
+    Copy-Item -LiteralPath (Join-Path $source 'JoeDashStatus.ps1') -Destination $fixture
     $launcher = [IO.File]::ReadAllText((Join-Path $source 'JoeDash.ps1'))
     $display = '[void]$form.ShowDialog()'
     if ($launcher.Split(@($display),[StringSplitOptions]::None).Length -ne 2) {throw 'Expected a single launcher display call.'}
