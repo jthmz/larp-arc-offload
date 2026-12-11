@@ -64,7 +64,9 @@ foreach ($inputPath in $Path) {
             $chain.Total.Rows++
             $chain.Modes[$mode].Rows++
             $cell = $row.MsBetweenDisplayChange
-            if ($cell -and $cell -ne 'NA') {
+            $dropColumn = $row.PSObject.Properties['Dropped']
+            $dropped = if ($dropColumn) { $dropColumn.Value }
+            if ($dropped -ne '1' -and $cell -and $cell -ne 'NA') {
                 $ms = [double]::Parse($cell,[Globalization.NumberStyles]::Float,$culture)
                 if ([double]::IsNaN($ms) -or [double]::IsInfinity($ms) -or $ms -lt 0) { throw "Invalid display interval in $file." }
                 if ($ms -gt 0) {
@@ -74,6 +76,16 @@ foreach ($inputPath in $Path) {
                         $chain.Modes[$mode].Intervals.Add($ms)
                     }
                     $chain.SeenDisplay = $true
+                }
+            }
+            # Some first displayed rows have no preceding interval. Optional columns can establish the boundary.
+            if (!$chain.SeenDisplay -and $dropped -ne '1') {
+                if ($dropped -eq '0') { $chain.SeenDisplay = $true }
+                foreach ($field in 'MsUntilDisplayed','DisplayedTime') {
+                    $column = $row.PSObject.Properties[$field]
+                    $value = 0.0
+                    if ($column -and [double]::TryParse($column.Value,[Globalization.NumberStyles]::Float,$culture,[ref]$value) -and
+                        $value -gt 0 -and ![double]::IsInfinity($value)) { $chain.SeenDisplay = $true; break }
                 }
             }
         }
