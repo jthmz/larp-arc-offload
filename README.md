@@ -16,7 +16,9 @@ The GPU dashboard shows the busiest Windows engine for this game on each adapter
 
 The default fresh install location is `%LOCALAPPDATA%\LarpCity-JoeDash`. Existing installations get a separate `bin-joe-dash` folder and `series-x-joe-dash.cmd`. Your original `series-x.cmd` starts stock Larp. **Uninstall.cmd** removes the Joe Dash game integration.
 
-To upgrade an earlier Joe Dash preview, close the game and run that preview's **Uninstall.cmd** before installing this one. If the uninstaller preserves edited files in `bin-joe-dash`, move that folder aside and keep it for reference.
+To update a verified preview 2 installation in place, close the game, open the new Joe Dash launcher, and click **Play**. Setup checks the existing executable, launcher, and runtime DLLs, replaces the executable, and records its new hash. Your saves, mod profiles, and game settings stay in place. If Windows interrupts the update, open the new launcher and click **Play** again.
+
+For a different earlier build, use that preview's **Uninstall.cmd** first. If its uninstaller preserves edited files in `bin-joe-dash`, move that folder aside and keep it for reference.
 
 The preview 3 source routes a close request on either the title window or Larp's display window through the usual suspend and shutdown sequence. The game log records `game window close requested`. Four isolated Windows processes verified the shutdown callbacks and clean exit. The preview 3 installer is a local candidate pending a live-title close and save-reopen check.
 
