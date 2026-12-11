@@ -4,14 +4,16 @@ param(
     [Parameter(Mandatory)][string]$Baseline,
     [Parameter(Mandatory)][string]$Candidate,
     [ValidateRange(0,2147483647)][int]$MinDraws = 4500,
-    [ValidateRange(0,2147483647)][int]$MaxDraws = 7999
+    [ValidateRange(0,2147483647)][int]$MaxDraws = 7999,
+    [ValidateRange(1,60000)][int]$HitchThresholdMs = 100,
+    [switch]$AsObject
 )
 
 $ErrorActionPreference = 'Stop'
 if ($MinDraws -gt $MaxDraws) { throw 'MinDraws must be less than or equal to MaxDraws.' }
 $numericCulture = [Globalization.CultureInfo]::InvariantCulture
 $timestamp = '^\s*(?<stamp>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\b'
-$interval = 'times between presents over \d+ frames:.*?\b99th\s+([\d.]+),\s+longest\s+([\d.]+)'
+$interval = 'times between presents over (?<frames>\d+) frames:.*?\b99th\s+(?<p99>[\d.]+),\s+longest\s+(?<longest>[\d.]+)'
 $performance = '(?<fps>[\d.]+) fps,.*?(?<draws>\d+) draws/frame;'
 
 function Get-Median([double[]]$Values) {
@@ -34,6 +36,7 @@ function Read-Run([string]$Name) {
         catch [IO.FileNotFoundException] { continue } # Launcher merged stderr while opening it.
         $reader = [IO.StreamReader]::new($file)
         $lastInterval = $null
+        $previousAt = $null
         try {
             while ($null -ne ($line = $reader.ReadLine())) {
                 $line = $line -replace '\x1b\[[0-9;]*m',''
@@ -54,27 +57,40 @@ function Read-Run([string]$Name) {
                 if ($line -notmatch $timestamp) { continue }
                 $stamp = $Matches.stamp
                 if ($line -match $interval) {
+                    $at = [DateTimeOffset]::Parse($stamp, $numericCulture)
+                    $elapsed = if ($null -ne $previousAt) { ($at - $previousAt).TotalSeconds } else { 0.0 }
                     $lastInterval = @{
-                        At = [DateTimeOffset]::Parse($stamp, $numericCulture)
-                        P99 = [double]::Parse($Matches[1], $numericCulture)
-                        Longest = [double]::Parse($Matches[2], $numericCulture)
+                        At = $at
+                        Seconds = $elapsed
+                        Frames = [long]$Matches.frames
+                        P99 = [double]::Parse($Matches.p99, $numericCulture)
+                        Longest = [double]::Parse($Matches.longest, $numericCulture)
                     }
+                    $previousAt = $at
                 } elseif ($line -match $performance) {
                     $draws = [int]$Matches.draws
                     if ($draws -ge $MinDraws -and $draws -le $MaxDraws) {
                         $fps = [double]::Parse($Matches.fps,$numericCulture)
                         $busy = $null
                         if ($line -match 'the card about (\d+)% busy') { $busy = [double]$Matches[1] }
-                        $p99 = $null; $longest = $null
+                        $p99 = $null; $longest = $null; $frames = 0L; $seconds = 0.0
                         if ($lastInterval) {
                             $gap = ([DateTimeOffset]::Parse($stamp, $numericCulture) - $lastInterval.At).TotalSeconds
-                            if ($gap -ge 0 -and $gap -lt 5) { $p99 = $lastInterval.P99; $longest = $lastInterval.Longest }
+                            if ($gap -ge 0 -and $gap -lt 5) {
+                                $p99 = $lastInterval.P99; $longest = $lastInterval.Longest
+                                # A missing interval line can make the previous timestamp an entire window too old.
+                                if ($lastInterval.Seconds -gt 0 -and $lastInterval.Frames -gt 0 -and
+                                    [math]::Abs($lastInterval.Frames / $lastInterval.Seconds - $fps) -le [math]::Max(0.25,$fps * 0.02)) {
+                                    $frames = $lastInterval.Frames; $seconds = $lastInterval.Seconds
+                                }
+                            }
                         }
                         # The launcher copies .err into the main log on exit.
-                        if (!$windows.ContainsKey($stamp) -or ($null -eq $windows[$stamp].P99 -and $null -ne $p99)) {
+                        if (!$windows.ContainsKey($stamp) -or ($null -eq $windows[$stamp].P99 -and $null -ne $p99) -or
+                            ($windows[$stamp].Seconds -eq 0 -and $seconds -gt 0)) {
                             $windows[$stamp] = [PSCustomObject]@{
                                 Fps=$fps; Busy=$busy
-                                P99=$p99; Longest=$longest
+                                P99=$p99; Longest=$longest; Frames=$frames; Seconds=$seconds
                             }
                         }
                     }
@@ -90,10 +106,22 @@ function Read-Run([string]$Name) {
         'Matching windows'=$rows.Count; 'Windows with card busy data'=0; 'Windows with interval data'=0
         'Median app FPS'='Unavailable'; 'Median card busy (%)'='Unavailable'
         'Median of window p99 intervals (ms)'='Unavailable'; 'Worst single interval (ms)'='Unavailable'
+        "Windows with a gap >= $HitchThresholdMs ms"='Unavailable'
+        'Timed coverage (s)'=0; 'App FPS over timed coverage'='Unavailable'
     }
     if (!$run['Observed render size(s)']) { $run['Observed render size(s)'] = 'Unavailable' }
     $paired = @($rows | Where-Object { $null -ne $_.P99 })
     $run['Windows with interval data'] = $paired.Count
+    if ($paired.Count) {
+        $run["Windows with a gap >= $HitchThresholdMs ms"] = @($paired | Where-Object { $_.Longest -ge $HitchThresholdMs }).Count
+    }
+    $timed = @($rows | Where-Object { $_.Seconds -gt 0 })
+    if ($timed.Count) {
+        $seconds = ($timed | Measure-Object Seconds -Sum).Sum
+        $frames = ($timed | Measure-Object Frames -Sum).Sum
+        $run['Timed coverage (s)'] = [math]::Round($seconds,2)
+        $run['App FPS over timed coverage'] = [math]::Round($frames/$seconds,2)
+    }
     $busyRows = @($rows | Where-Object { $null -ne $_.Busy })
     $run['Windows with card busy data'] = $busyRows.Count
     if ($rows.Count -ge 2) { $run['Median app FPS'] = Get-Median $rows.Fps }
@@ -107,7 +135,8 @@ function Read-Run([string]$Name) {
 
 $before = Read-Run $Baseline
 $after = Read-Run $Candidate
-Write-Host "Approximately five-second windows with $MinDraws to $MaxDraws draws per frame. Each summary needs at least two matching windows."
-$before.Keys | ForEach-Object { [PSCustomObject]@{ Metric=$_; Baseline=$before[$_]; Candidate=$after[$_] } } |
-    Format-Table -AutoSize -Wrap
+$report = @($before.Keys | ForEach-Object { [PSCustomObject]@{ Metric=$_; Baseline=$before[$_]; Candidate=$after[$_] } })
+if ($AsObject) { $report; return }
+Write-Host "Approximately five-second windows with $MinDraws to $MaxDraws draws per frame. Median summaries need at least two matching windows."
+$report | Format-Table -AutoSize -Wrap
 Write-Host 'Scene, settings and competing work can differ. These measurements alone cannot establish a performance effect.'
