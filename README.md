@@ -51,6 +51,13 @@ The comparison script accepts a finished log or the live `.err` file. It reports
 
 Use `-BaselineRangeUtc` and `-CandidateRangeUtc` to compare complete frame-timing windows between recorded landmarks in one or two logs. [Compare matched route segments](https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/matched-frame-pacing.md)
 
+For a finished PresentMon 2.6.1 CSV, `Measure-DisplayCadence.ps1` reads the visible display intervals for each Larp process and swap chain. It reports display changes per second, p99, longest gap and the number of gaps of at least 100 ms. `-ByMode` shows which Windows presentation mode ended each interval, including transitions. Compare captures of the same scene with the game in focus and inspect any changes in presentation mode. [PresentMon CSV metrics](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md#csv-output)
+
+```powershell
+.\Measure-DisplayCadence.ps1 -Path .\fixed-2x.csv,.\fixed-3x.csv -ByMode |
+    Format-Table Capture,PresentMode,VisibleChangesPerSecond,DisplayP99Ms,LongDisplayGaps
+```
+
 ## Compatibility and evidence
 
 A stationary 1440p storefront test on the RTX 4070 measured 49.77 visible changes/s with fixed 2× frame generation and 62.35 with fixed 3×. Larp rendered 25.54 and 24.39 application FPS respectively. The report also documents a Follow game sample and a five-minute stutter trace. [Frame pacing measurements](https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/rtx4070-storefront-frame-pacing.md)
