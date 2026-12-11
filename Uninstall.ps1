@@ -17,6 +17,11 @@ try {
     foreach ($p in @(Get-Process -Name larp -ErrorAction SilentlyContinue)) {
         if ($p.Path -eq $exe) { throw 'Close the running Joe Dash build before uninstalling.' }
     }
+    $edition = $LarpEditions[$manifest.edition]
+    $binary = @($manifest.files | Where-Object { $_.path -eq 'larp.exe' })[0]
+    if ($binary.sha256 -eq $edition.Preview2Exe -and [IO.File]::Exists($exe) -and (Get-ArcHash $exe) -eq $edition.Preview4Exe) {
+        throw 'The previous upgrade still needs to record its new executable. Run the new Install.cmd before uninstalling.'
+    }
     # Preflight all paths before touching anything. The explicit file list protects
     # added files, and the per-file hashes protect edits to the installed copies.
     $files = @($manifest.files | ForEach-Object {

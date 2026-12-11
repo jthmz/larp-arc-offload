@@ -78,11 +78,13 @@ try {
     if ($expected -notmatch '^[a-f0-9]{64}$' -or (Get-ArcHash $payload) -ne $expected) { throw "The packaged $($edition.Name) executable does not match its SHA-256 digest." }
     $arc = Get-ArcChild $root $ArcBinName
     $entry = Get-ArcChild $root $ArcEntryName
+    $upgrade = $false
 
     if (Test-Path -LiteralPath $arc) {
         $manifest = Get-ArcManifest $arc
         $binary = @($manifest.files | Where-Object { $_.path -eq 'larp.exe' })[0]
-        if ($manifest.edition -ne $edition.Name -or $binary.sha256 -ne $expected) { throw 'A different Joe Dash build is installed. Uninstall that build before replacing it.' }
+        $upgrade = $manifest.edition -eq $edition.Name -and $binary.sha256 -eq $edition.Preview2Exe -and $expected -eq $edition.Preview4Exe
+        if ($manifest.edition -ne $edition.Name -or ($binary.sha256 -ne $expected -and !$upgrade)) { throw 'A different Joe Dash build is installed. Uninstall that build before replacing it.' }
         $launcher = @($manifest.files | Where-Object { $_.path -eq 'launch.ps1' })[0]
         if ($launcher.sha256 -ne (Get-ArcTextHash (Build-ArcLauncher $stock)) -or $manifest.entryHash -ne (Get-ArcTextHash $ArcEntryText)) {
             throw 'Installed launcher ownership record differs from this package.'
@@ -92,14 +94,31 @@ try {
             if ($f.path -notin 'larp.exe','launch.ps1' -and [IO.Path]::GetExtension($f.path) -ne '.dll') { continue }
             $file = Get-ArcChild $arc $f.path
             if (![IO.File]::Exists($file)) { throw "Installed runtime file is missing: $file" }
-            if ((Get-ArcHash $file) -ne $f.sha256) {
+            $actual = Get-ArcHash $file
+            if ($upgrade -and $f.path -eq 'larp.exe') {
+                $installedExe = $file
+                $alreadySwapped = $actual -eq $expected
+                # A successful image replacement can precede a crash or locked manifest.
+                if ($alreadySwapped) { continue }
+            }
+            if ($actual -ne $f.sha256) {
                 throw "Installed runtime file was modified: $file"
+            }
+            if ($upgrade -and [IO.Path]::GetExtension($f.path) -eq '.dll') {
+                $original = Get-ArcChild $base $f.path
+                if (![IO.File]::Exists($original) -or (Get-ArcHash $original) -ne $actual) {
+                    throw "Installed DLL does not match its original stock copy: $file"
+                }
             }
         }
         if ([IO.File]::Exists($entry)) {
             if ((Get-ArcHash $entry) -ne $manifest.entryHash) { throw "A modified launcher occupies $entry" }
-            Write-Host "$($edition.Name) Joe Dash build already installed in $arc"
-            return
+            if (!$upgrade) {
+                Write-Host "$($edition.Name) Joe Dash build already installed in $arc"
+                return
+            }
+        } elseif ($upgrade) {
+            throw "Cannot verify the previous preview's launcher: $entry"
         }
         # Interrupted after publishing the runtime: recreate only the missing entry.
     } elseif (Test-Path -LiteralPath $entry) { throw "A launcher already occupies $entry" }
@@ -107,6 +126,28 @@ try {
     $stageName = '.larp-joe-dash-stage-' + [Guid]::NewGuid().ToString('N')
     $stagePath = Get-ArcChild $root $stageName
     $stage = (New-Item -ItemType Directory -Path $stagePath -ErrorAction Stop).FullName
+    if ($upgrade) {
+        foreach ($process in @(Get-Process -Name larp -ErrorAction SilentlyContinue)) {
+            if ($process.Path -eq $installedExe) { throw 'Close the running Joe Dash game and retry the upgrade.' }
+        }
+        $marker = Get-ArcChild $arc $ArcMarker
+        $newMarker = [IO.Path]::Combine($stage,$ArcMarker)
+        $binary.sha256 = $expected
+        [IO.File]::WriteAllText($newMarker, ($manifest | ConvertTo-Json -Depth 5))
+        if (!$alreadySwapped) {
+            $newExe = [IO.Path]::Combine($stage,'larp.exe')
+            [IO.File]::Copy($payload,$newExe,$false)
+            if ((Get-ArcHash $newExe) -ne $expected) { throw 'Staged upgrade executable failed verification.' }
+            try { [IO.File]::Replace($newExe,$installedExe,[Management.Automation.Language.NullString]::Value) }
+            catch { throw "Could not replace the Joe Dash executable. Close the game and retry. $($_.Exception.GetBaseException().Message)" }
+        }
+        # Publish ownership last. A retry accepts only this exact new image under
+        # the verified old record and rechecks the entry, launcher and DLLs first.
+        try { [IO.File]::Replace($newMarker,$marker,[Management.Automation.Language.NullString]::Value) }
+        catch { throw "The new executable is ready. Close any program using the ownership record and retry the upgrade. $($_.Exception.GetBaseException().Message)" }
+        Write-Host "Updated $($edition.Name) Joe Dash in $arc"
+        return
+    }
     $entryTmp = [IO.Path]::Combine($stage,$ArcEntryName)
     [IO.File]::WriteAllText($entryTmp,$ArcEntryText,[Text.Encoding]::ASCII)
     if (!(Test-Path -LiteralPath $arc)) {
