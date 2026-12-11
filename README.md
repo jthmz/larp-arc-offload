@@ -51,6 +51,8 @@ The included comparison script reads two local logs and reports the number of co
 
 ## Compatibility and evidence
 
+A stationary 1440p storefront test on the RTX 4070 measured 49.77 visible changes/s with fixed 2× frame generation and 62.35 with fixed 3×. Larp rendered 25.54 and 24.39 application FPS respectively. The report also documents a Follow game sample and a five-minute stutter trace. [Frame pacing measurements](https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/rtx4070-storefront-frame-pacing.md)
+
 A Series X session at 2560×1440 with DLSS Balanced used an RTX 4070 to render and an Intel Arc A380 to prepare textures. With `-MoreTextures`, the first ten transfer summaries recorded 2,646 completed jobs and 696 MiB of texture output over 158 seconds. The first 64 KiB job took 0.388 ms. The earlier A380-only build and this build had similar application FPS in the sampled scenes. The scenes had different draw counts, so the comparison cannot establish a frame-rate or stutter improvement.
 
 A hardware test reversed the GPU roles. Each device matched the CPU reference in all 168 cases, including compressed, uncompressed and packed textures with padded rows. The NVIDIA GPU software suite passed 458 tests. Both Windows editions passed installation and launcher checks using their official runtime packages. Radeon hardware validation is still open.

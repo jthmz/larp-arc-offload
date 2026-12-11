@@ -1,0 +1,5 @@
+scope,series,plugin_mode,requested_multiplier,latest_plugin_output_frames,window_seconds,app_intervals,app_seconds,app_fps,median_draws_per_frame,display_intervals,display_seconds,display_changes_per_second,display_p99_ms,display_max_ms,display_gaps_ge100ms,median_app_window_p99_ms,max_app_interval_ms
+stationary_storefront,1,follow_game,2,1,44,985,40.745399,24.174509,4704,1049,43.998183,23.841894,149.7736,279.5403,20,76.15,120.3
+stationary_storefront,2,fixed,3,3,73,1620,66.429610,24.386716,4822,4550,72.975808,62.349430,51.0400,69.4276,0,69.80,87.6
+stationary_storefront,3,fixed,2,2,72,1692,66.249326,25.539882,4696,3582,71.974641,49.767529,52.2227,70.7021,0,66.20,76.5
+mixed_five_minute_observation,,mixed,,,300.138416,7382,295.717846,24.962984,,10495,299.870688,34.998419,64.8633,931.9406,35,68.35,904.2
