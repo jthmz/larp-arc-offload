@@ -5,7 +5,8 @@ A Windows launcher and in-game GPU dashboard for LarpCity v1.3.0, created from J
 ## Install and play
 
 1. On the releases page, download **JoeDash-Setup.exe** from the preview you want and double-click it. It contains both patched Windows x64 editions and the launcher. The ZIP edition opens through **Joe Dash.cmd** after extraction. [Download Joe Dash](https://github.com/jthmz/larp-arc-offload/releases)
-2. Choose **Single GPU** or **Secondary GPU**. Choose **Game setting** for any graphics option you want Larp to manage. The launcher remembers the choices you use.
+2. Joe Dash starts in **Single GPU** mode, with the CPU preparing streamed textures. Choose **Secondary GPU** to try that work on a second card. The CPU finished sooner on the tested PCIe Gen3 ×1 link. [Texture transfer measurements](benchmarks/rtx4070-a380-gen3x1.csv)
+   Choose **Game setting** for graphics options you want Larp to manage. Joe Dash remembers the choices you use.
 3. Click **Install and play**. Joe Dash recognizes existing Larp installations. For a first installation, select your render GPU's package and your own game folder when prompted. Setup downloads and checks the matching official runtime. [Supported upstream release](https://github.com/larpcity/larp/releases/tag/v1.3.0)
 4. Press **F2** for GPU status, **F9** for the FPS panel, and **F10** for Larp's graphics settings. Start Joe Dash again to change modes.
 

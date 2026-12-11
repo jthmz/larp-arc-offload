@@ -38,7 +38,8 @@
         <ComboBox x:Name="Textures"/>
       </StackPanel>
     </Grid>
-    <TextBlock x:Name="ModeHint" MinHeight="34" Margin="0,6,0,0" Foreground="#9BCEC8" FontSize="12"/>
+    <TextBlock x:Name="ModeHint" Margin="0,6,0,2" Foreground="#9BCEC8" FontSize="12"/>
+    <TextBlock FontSize="12"><Hyperlink x:Name="TransferMeasurements" Foreground="#9BCEC8">Texture transfer measurements</Hyperlink></TextBlock>
     <Grid>
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
       <StackPanel>
