@@ -109,7 +109,7 @@ function Add-Edition([string]$Edition, [string]$ExePath, [string]$SourcePath, [s
 }
 
 $files = @(
-    'Joe Dash.cmd', 'JoeDash.ps1', 'JoeDash.xaml', 'Build-JoeDashSetup.ps1', 'bootstrap/JoeDashSetup.cs', 'tests/Test-JoeDashSetup.ps1',
+    'Joe Dash.cmd', 'JoeDash.ps1', 'JoeDashStatus.ps1', 'JoeDash.xaml', 'Build-JoeDashSetup.ps1', 'bootstrap/JoeDashSetup.cs', 'tests/Test-JoeDashSetup.ps1', 'tests/Test-JoeDashStatus.ps1',
     'benchmarks/rtx4070-a380-gen3x1.csv',
     'README.md', 'LICENSE', 'UPSTREAM.txt', 'UPSTREAM-AMD.txt', 'Build.ps1', 'Package.ps1', 'patches/arc-offload.patch',
     'Install.cmd', 'Install.ps1', 'Play.cmd', 'Play.ps1', 'Uninstall.cmd', 'Uninstall.ps1',
