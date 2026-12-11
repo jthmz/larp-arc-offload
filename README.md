@@ -43,7 +43,7 @@ While playing, open `logs\joe-dash-play.log.err` in the Larp folder. After exit,
 
 To investigate stutter, compare **times between presents** on the same save, route, console model, resolution, upscaler mode and frame-generation setting. Check whether slow secondary transfers recur at the same times as long present intervals. A single Task Manager utilization snapshot cannot establish that relationship.
 
-The included comparison script reads two local logs and reports the number of comparable samples, median application FPS, GPU busy time, median of the reported window p99s, and the longest observed interval. It accepts a finished log or the live `.err` file. Supply your own draw-count range when testing another scene.
+The comparison script accepts a finished log or the live `.err` file. It reports application FPS, GPU busy time, the median of the window p99s, and the longest present interval. The hitch row counts how many sampled windows contained at least one gap of 100 ms or longer. Use `-HitchThresholdMs` to change that threshold. Timed coverage and its FPS use the frame counts and elapsed time of complete, consistent windows. Supply a draw-count range appropriate to the scene. Add `-AsObject` to export the rows with PowerShell.
 
 ```powershell
 .\Compare-Logs.ps1 -Baseline .\baseline.log -Candidate .\candidate.log -MinDraws 4500 -MaxDraws 7999
