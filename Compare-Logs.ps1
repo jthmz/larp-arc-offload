@@ -6,12 +6,26 @@ param(
     [ValidateRange(0,2147483647)][int]$MinDraws = 4500,
     [ValidateRange(0,2147483647)][int]$MaxDraws = 7999,
     [ValidateRange(1,60000)][int]$HitchThresholdMs = 100,
+    [ValidateCount(2,2)][string[]]$BaselineRangeUtc,
+    [ValidateCount(2,2)][string[]]$CandidateRangeUtc,
     [switch]$AsObject
 )
 
 $ErrorActionPreference = 'Stop'
 if ($MinDraws -gt $MaxDraws) { throw 'MinDraws must be less than or equal to MaxDraws.' }
 $numericCulture = [Globalization.CultureInfo]::InvariantCulture
+if ([bool]$BaselineRangeUtc -ne [bool]$CandidateRangeUtc) { throw 'Provide a UTC start and end for both logs.' }
+function Read-Range([string[]]$Values) {
+    if (!$Values) {return}
+    $times = @(foreach ($value in $Values) {
+        if ($value -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?Z$') {throw 'Use an ISO 8601 UTC timestamp ending in Z.'}
+        [DateTimeOffset]::Parse($value, $numericCulture)
+    })
+    if ($times[0] -ge $times[1]) {throw 'The UTC interval must end after it starts.'}
+    $times
+}
+$baselineRange = @(Read-Range $BaselineRangeUtc)
+$candidateRange = @(Read-Range $CandidateRangeUtc)
 $timestamp = '^\s*(?<stamp>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\b'
 $interval = 'times between presents over (?<frames>\d+) frames:.*?\b99th\s+(?<p99>[\d.]+),\s+longest\s+(?<longest>[\d.]+)'
 $performance = '(?<fps>[\d.]+) fps,.*?(?<draws>\d+) draws/frame;'
@@ -23,7 +37,7 @@ function Get-Median([double[]]$Values) {
     return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
-function Read-Run([string]$Name) {
+function Read-Run([string]$Name, [DateTimeOffset[]]$Range) {
     $base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Name)
     if ($base.EndsWith('.err', [StringComparison]::OrdinalIgnoreCase)) { $base = $base.Substring(0,$base.Length - 4) }
     $paths = @($base, ($base + '.err')) | Where-Object { [IO.File]::Exists($_) }
@@ -61,6 +75,7 @@ function Read-Run([string]$Name) {
                     $elapsed = if ($null -ne $previousAt) { ($at - $previousAt).TotalSeconds } else { 0.0 }
                     $lastInterval = @{
                         At = $at
+                        From = $previousAt
                         Seconds = $elapsed
                         Frames = [long]$Matches.frames
                         P99 = [double]::Parse($Matches.p99, $numericCulture)
@@ -84,6 +99,10 @@ function Read-Run([string]$Name) {
                                     $frames = $lastInterval.Frames; $seconds = $lastInterval.Seconds
                                 }
                             }
+                        }
+                        if ($Range.Count -and ($seconds -le 0 -or $lastInterval.From -lt $Range[0] -or $lastInterval.At -gt $Range[1])) {
+                            $lastInterval = $null
+                            continue
                         }
                         # The launcher copies .err into the main log on exit.
                         if (!$windows.ContainsKey($stamp) -or ($null -eq $windows[$stamp].P99 -and $null -ne $p99) -or
@@ -130,11 +149,15 @@ function Read-Run([string]$Name) {
     if ($paired.Count -ge 2) {
         $run['Median of window p99 intervals (ms)'] = Get-Median $paired.P99
     }
+    if ($Range.Count) {
+        $run.Insert(0,'Timing interval (UTC)',($Range[0].UtcDateTime.ToString('o') + ' to ' + $Range[1].UtcDateTime.ToString('o')))
+        $run.Insert(1,'Configuration and render-size scope','Whole input log')
+    }
     return $run
 }
 
-$before = Read-Run $Baseline
-$after = Read-Run $Candidate
+$before = Read-Run $Baseline $baselineRange
+$after = Read-Run $Candidate $candidateRange
 $report = @($before.Keys | ForEach-Object { [PSCustomObject]@{ Metric=$_; Baseline=$before[$_]; Candidate=$after[$_] } })
 if ($AsObject) { $report; return }
 Write-Host "Approximately five-second windows with $MinDraws to $MaxDraws draws per frame. Median summaries need at least two matching windows."

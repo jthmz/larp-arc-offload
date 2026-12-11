@@ -49,6 +49,8 @@ The comparison script accepts a finished log or the live `.err` file. It reports
 .\Compare-Logs.ps1 -Baseline .\baseline.log -Candidate .\candidate.log -MinDraws 4500 -MaxDraws 7999
 ```
 
+Use `-BaselineRangeUtc` and `-CandidateRangeUtc` to compare complete frame-timing windows between recorded landmarks in one or two logs. [Compare matched route segments](https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/matched-frame-pacing.md)
+
 ## Compatibility and evidence
 
 A stationary 1440p storefront test on the RTX 4070 measured 49.77 visible changes/s with fixed 2× frame generation and 62.35 with fixed 3×. Larp rendered 25.54 and 24.39 application FPS respectively. The report also documents a Follow game sample and a five-minute stutter trace. [Frame pacing measurements](https://github.com/jthmz/larp-arc-offload/blob/main/benchmarks/rtx4070-storefront-frame-pacing.md)
