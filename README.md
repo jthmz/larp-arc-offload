@@ -4,7 +4,7 @@ A Windows launcher and in-game GPU dashboard for LarpCity v1.3.0, created from J
 
 ## Install and play
 
-1. Download **JoeDash-Setup.exe** and double-click it. It contains both patched Windows x64 editions and the launcher. The ZIP edition opens through **Joe Dash.cmd** after extraction. [Download Joe Dash](https://github.com/jthmz/larp-arc-offload/releases/tag/v0.3.0-preview.2)
+1. On the releases page, download **JoeDash-Setup.exe** from the preview you want and double-click it. It contains both patched Windows x64 editions and the launcher. The ZIP edition opens through **Joe Dash.cmd** after extraction. [Download Joe Dash](https://github.com/jthmz/larp-arc-offload/releases)
 2. Choose **Single GPU** or **Secondary GPU**. Choose **Game setting** for any graphics option you want Larp to manage. The launcher remembers the choices you use.
 3. Click **Install and play**. Joe Dash recognizes existing Larp installations. For a first installation, select your render GPU's package and your own game folder when prompted. Setup downloads and checks the matching official runtime. [Supported upstream release](https://github.com/larpcity/larp/releases/tag/v1.3.0)
 4. Press **F2** for GPU status, **F9** for the FPS panel, and **F10** for Larp's graphics settings. Start Joe Dash again to change modes.
@@ -12,6 +12,10 @@ A Windows launcher and in-game GPU dashboard for LarpCity v1.3.0, created from J
 The GPU dashboard shows the busiest Windows engine for this game on each adapter, the PCIe generation and lane width reported by each Windows device endpoint, and completed game texture transfers. A dash means the reading is unavailable. The maximum frame gap covers the last dashboard refresh interval.
 
 The default fresh install location is `%LOCALAPPDATA%\LarpCity-JoeDash`. Existing installations get a separate `bin-joe-dash` folder and `series-x-joe-dash.cmd`. Your original `series-x.cmd` starts stock Larp. **Uninstall.cmd** removes the Joe Dash game integration.
+
+To upgrade an earlier Joe Dash preview, close the game and run that preview's **Uninstall.cmd** before installing this one. If the uninstaller preserves edited files in `bin-joe-dash`, move that folder aside and keep it for reference.
+
+The preview 3 source routes a close request on either the title window or Larp's display window through the usual suspend and shutdown sequence. The game log records `game window close requested`. Four isolated Windows processes verified the shutdown callbacks and clean exit. The preview 3 installer is a local candidate pending a live-title close and save-reopen check.
 
 For command-line launches, use `Play.cmd -SingleGpu -Dashboard` or `Play.cmd -MoreTextures -Dashboard -Resolution 1440p -DisplayMode borderless -FpsPanel mini`. These switches apply to that launch. Fresh setup supports the official NVIDIA and AMD render editions. Other secondary adapters must pass the runtime check on the player's PC.
 
@@ -62,8 +66,8 @@ Use an x64 Visual Studio developer shell with Git, Rust **1.98.1** for `x86_64-p
 .\Build.ps1 -Edition NVIDIA
 .\Build.ps1 -Edition AMD
 .\Package.ps1
-$zip = Get-Item .\dist\JoeDash-v0.3.0-preview.2-windows-x64.zip
-.\Build-JoeDashSetup.ps1 -Archive $zip.FullName -ExpectedSha256 (Get-FileHash $zip.FullName).Hash -Version '0.3.0-preview.2' -OutputFile .\dist\JoeDash-Setup.exe
+$zip = Get-Item .\dist\JoeDash-v0.3.0-preview.3-windows-x64.zip
+.\Build-JoeDashSetup.ps1 -Archive $zip.FullName -ExpectedSha256 (Get-FileHash $zip.FullName).Hash -Version '0.3.0-preview.3' -OutputFile .\dist\JoeDash-Setup.exe
 ```
 
 From a patched source checkout with two compatible D3D12 hardware adapters, run the device parity test.

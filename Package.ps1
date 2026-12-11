@@ -46,6 +46,10 @@ function Test-SourceArchive([string]$Path, [string]$Edition) {
         try {
             if (!$source.ReadToEnd().Contains($workerMarker)) { throw "Missing secondary GPU self-check in $Path." }
         } finally { $source.Dispose() }
+        $lifecycle = [IO.StreamReader]::new($zip.GetEntry('crates/larp-hle/src/modules/lifecycle.rs').Open())
+        try {
+            if (!$lifecycle.ReadToEnd().Contains($closeMarker)) { throw "Missing graceful window close in $Path." }
+        } finally { $lifecycle.Dispose() }
     } finally { $zip.Dispose() }
 }
 
@@ -87,6 +91,7 @@ function Add-Edition([string]$Edition, [string]$ExePath, [string]$SourcePath, [s
         if (!$metadata.Contains($pin.Commit.Substring(0,12))) { throw "$exe does not identify the $Edition upstream revision." }
         if (!$metadata.Contains($workerMarker)) { throw "$exe does not identify the secondary GPU patch." }
         if (!$metadata.Contains('GPU dashboard toggled')) { throw "$exe is missing the F2 dashboard." }
+        if (!$metadata.Contains($closeMarker)) { throw "$exe is missing the graceful window close fix." }
         $sha = [Security.Cryptography.SHA256]::Create()
         try { $hex = [BitConverter]::ToString($sha.ComputeHash($binary)).Replace('-', '').ToLowerInvariant() }
         finally { $sha.Dispose() }
@@ -116,12 +121,13 @@ foreach ($name in $files) {
     }
 }
 $dest = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).FullName
-$out = Join-Path $dest 'JoeDash-v0.3.0-preview.2-windows-x64.zip'
+$out = Join-Path $dest 'JoeDash-v0.3.0-preview.3-windows-x64.zip'
 $id = [Guid]::NewGuid().ToString('N')
 $part = Join-Path $dest "$id.zip.tmp"
 $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
 $compress = [IO.Compression.CompressionLevel]::Optimal
 $workerMarker = 'detiling: secondary GPU self-check passed'
+$closeMarker = 'game window close requested'
 try {
     $release = [IO.Compression.ZipFile]::Open($part, [IO.Compression.ZipArchiveMode]::Create)
     try {
